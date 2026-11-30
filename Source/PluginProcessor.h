@@ -104,7 +104,9 @@ private:
 
     // Smoothed continuous parameters
     juce::SmoothedValue<double> smOffsetSt, smFloorHz;
-    juce::SmoothedValue<double> smDetune, smTiming, smDrift, smAirBlend, smTilt, smFormantVar, smWidth, smMix, smOutGain;
+    juce::SmoothedValue<double> smDetune, smTiming, smDrift, smAirBlend, smTilt, smFormantVar, smWidth, smMix;
+    juce::SmoothedValue<double, juce::ValueSmoothingTypes::Multiplicative> smOutGainLin;
+    std::atomic<bool> pendingSnap { false };
 
     // Cached raw parameter pointers
     std::atomic<float>* pMinF0       = nullptr;

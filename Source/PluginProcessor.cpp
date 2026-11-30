@@ -129,7 +129,7 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     smFormantVar.reset(fs, rampSec);
     smWidth.reset(fs, rampSec);
     smMix.reset(fs, rampSec);
-    smOutGain.reset(fs, rampSec);
+    smOutGainLin.reset(fs, rampSec);
 
     smOffsetSt.setCurrentAndTargetValue(pOffsetSt->load());
     smFloorHz.setCurrentAndTargetValue(pFloorHz->load());
@@ -141,7 +141,8 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     smFormantVar.setCurrentAndTargetValue(pFormantVar->load() * 0.01);
     smWidth.setCurrentAndTargetValue(pWidth->load() * 0.01);
     smMix.setCurrentAndTargetValue(pMix->load() * 0.01);
-    smOutGain.setCurrentAndTargetValue(pOutGain->load());
+    smOutGainLin.setCurrentAndTargetValue(std::pow(10.0, static_cast<double>(pOutGain->load()) * 0.05));
+    pendingSnap.store(false, std::memory_order_relaxed);
 }
 
 void ChoirFairyAudioProcessor::releaseResources()
@@ -173,20 +174,39 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
     for (int i = std::max(2, numInCh); i < numOutCh; ++i)
         buffer.clear(i, 0, numSamples);
 
-    if (numSamples <= 0 || numInCh <= 0 || numOutCh <= 0)
+    const int bufCh = buffer.getNumChannels();
+    if (numSamples <= 0 || numInCh <= 0 || numOutCh <= 0 || bufCh <= 0)
         return;
 
-    smOffsetSt.setTargetValue(pOffsetSt->load());
-    smFloorHz.setTargetValue(pFloorHz->load());
-    smDetune.setTargetValue(pDetune->load());
-    smTiming.setTargetValue(pTiming->load());
-    smDrift.setTargetValue(pDrift->load() * 0.01);
-    smAirBlend.setTargetValue(pAirBlend->load() * 0.01);
-    smTilt.setTargetValue(pTilt->load());
-    smFormantVar.setTargetValue(pFormantVar->load() * 0.01);
-    smWidth.setTargetValue(pWidth->load() * 0.01);
-    smMix.setTargetValue(pMix->load() * 0.01);
-    smOutGain.setTargetValue(pOutGain->load());
+    const double tgtOutGainLin = std::pow(10.0, static_cast<double>(pOutGain->load()) * 0.05);
+    if (pendingSnap.exchange(false, std::memory_order_acquire))
+    {
+        smOffsetSt.setCurrentAndTargetValue(pOffsetSt->load());
+        smFloorHz.setCurrentAndTargetValue(pFloorHz->load());
+        smDetune.setCurrentAndTargetValue(pDetune->load());
+        smTiming.setCurrentAndTargetValue(pTiming->load());
+        smDrift.setCurrentAndTargetValue(pDrift->load() * 0.01);
+        smAirBlend.setCurrentAndTargetValue(pAirBlend->load() * 0.01);
+        smTilt.setCurrentAndTargetValue(pTilt->load());
+        smFormantVar.setCurrentAndTargetValue(pFormantVar->load() * 0.01);
+        smWidth.setCurrentAndTargetValue(pWidth->load() * 0.01);
+        smMix.setCurrentAndTargetValue(pMix->load() * 0.01);
+        smOutGainLin.setCurrentAndTargetValue(tgtOutGainLin);
+    }
+    else
+    {
+        smOffsetSt.setTargetValue(pOffsetSt->load());
+        smFloorHz.setTargetValue(pFloorHz->load());
+        smDetune.setTargetValue(pDetune->load());
+        smTiming.setTargetValue(pTiming->load());
+        smDrift.setTargetValue(pDrift->load() * 0.01);
+        smAirBlend.setTargetValue(pAirBlend->load() * 0.01);
+        smTilt.setTargetValue(pTilt->load());
+        smFormantVar.setTargetValue(pFormantVar->load() * 0.01);
+        smWidth.setTargetValue(pWidth->load() * 0.01);
+        smMix.setTargetValue(pMix->load() * 0.01);
+        smOutGainLin.setTargetValue(tgtOutGainLin);
+    }
 
     choirfairy2::EngineParams p;
     p.minF0Hz        = pMinF0->load();
@@ -198,9 +218,11 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
     p.audition       = static_cast<choirfairy2::AuditionMode>(static_cast<int>(std::round(pAudition->load())));
     p.bypass         = pBypass->load() > 0.5f;
 
-    const bool hasInR  = (numInCh >= 2);
-    const bool hasOutR = (numOutCh >= 2);
+    const bool hasInR  = (numInCh >= 2 && bufCh >= 2);
+    const bool hasOutR = (numOutCh >= 2 && bufCh >= 2);
 
+    const float* inL = buffer.getReadPointer(0);
+    const float* inR = hasInR ? buffer.getReadPointer(1) : nullptr;
     float* chL = buffer.getWritePointer(0);
     float* chR = hasOutR ? buffer.getWritePointer(1) : nullptr;
 
@@ -216,13 +238,15 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
         p.formantVar     = smFormantVar.getNextValue();
         p.stereoWidth    = smWidth.getNextValue();
         p.doublerMix     = smMix.getNextValue();
-        p.outputGainDb   = smOutGain.getNextValue();
+        p.outputGainLin  = smOutGainLin.getNextValue();
 
-        double l = static_cast<double>(chL[i]);
-        double r = hasInR ? static_cast<double>(chR[i]) : l;
+        const float rawL = inL[i];
+        const float rawR = hasInR ? inR[i] : rawL;
+        double l = std::isfinite(rawL) ? static_cast<double>(rawL) : 0.0;
+        double r = std::isfinite(rawR) ? static_cast<double>(rawR) : 0.0;
 
-        const float inMono = static_cast<float>(0.5 * (l + r));
         engine.processStereoSample(l, r, p);
+        const float inMonoAligned = static_cast<float>(engine.getLastDelayedMono());
         const float outMono = static_cast<float>(0.5 * (l + r));
 
         if (hasOutR)
@@ -235,7 +259,7 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
             chL[i] = outMono;
         }
 
-        inputScope.push(inMono);
+        inputScope.push(inMonoAligned);
         outputScope.push(outMono);
     }
 
@@ -265,7 +289,10 @@ void ChoirFairyAudioProcessor::setStateInformation(const void* data, int sizeInB
 {
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType()))
+    {
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+        pendingSnap.store(true, std::memory_order_release);
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

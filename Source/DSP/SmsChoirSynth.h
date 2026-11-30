@@ -19,7 +19,7 @@ class SmsChoirSynth
 {
 public:
     static constexpr int kMaxVoices    = 4;
-    static constexpr int kDelayBufSize = 8192;
+    static constexpr int kDelayBufSize = 16384; // Supports up to 85 ms @ 192 kHz with zero clamping
     static constexpr int kSinTableSize = 4096;
     static constexpr int kSinTableMask = kSinTableSize - 1;
 
@@ -56,6 +56,7 @@ public:
 
         airModInc[0] = 6.283185307179586 * 0.33 * invFs * 8.0;
         airModInc[1] = 6.283185307179586 * 0.47 * invFs * 8.0;
+        voiceBlendAlpha = 1.0 - std::exp(-1.0 / (0.015 * fs));
 
         reset();
     }
@@ -65,6 +66,8 @@ public:
         hopSampleIdx = 0;
         ctrlCounter = 0;
         isJumpHop = false;
+        voiceBlendInit = false;
+        fourVoiceBlend = 0.0;
         curFrameA = SpectralFrame {};
         curFrameB = SpectralFrame {};
         lastTiltDb = -999.0;
@@ -139,7 +142,19 @@ public:
             ++hopSampleIdx;
 
         const int nHarm = std::clamp(numHarmonics, 1, kMaxHarmonics);
-        const int numVoices = fourVoiceChoir ? 4 : 2;
+
+        // Smooth 15 ms crossfade for 2-VOICE <-> 4-VOICE switching (zero clicks or delay jumps!)
+        const double tgtFour = fourVoiceChoir ? 1.0 : 0.0;
+        if (!voiceBlendInit)
+        {
+            fourVoiceBlend = tgtFour;
+            voiceBlendInit = true;
+        }
+        else
+        {
+            fourVoiceBlend += voiceBlendAlpha * (tgtFour - fourVoiceBlend);
+        }
+        const int numVoices = (fourVoiceBlend > 1e-4) ? 4 : 2;
 
         // Recompute harmonic tilt table only when tiltDb changes
         if (std::abs(tiltDb - lastTiltDb) > 1e-4)
@@ -163,7 +178,7 @@ public:
         static constexpr double vDetScale[4] = { -1.0,  1.0, -0.42,  0.46 };
         static constexpr double vGainL[4]    = {  1.0,  0.0,  0.80,  0.28 };
         static constexpr double vGainR[4]    = {  0.0,  1.0,  0.28,  0.80 };
-        const double voiceNorm = fourVoiceChoir ? 0.58 : 1.0;
+        const double voiceNorm = 1.0 + fourVoiceBlend * (0.58 - 1.0);
 
         // Update slow LFO pitch-drift ratios & air chorus mod every 8 samples (6 kHz control rate!)
         if ((ctrlCounter++ & 7) == 0)
@@ -272,39 +287,41 @@ public:
         const double dAirL1 = std::clamp((baseMs * 0.76 + modMs * airModVal[0]) * msToSamp, 1.0, maxDel);
         const double dAirR1 = std::clamp((baseMs * 1.22 + modMs * airModVal[1]) * msToSamp, 1.0, maxDel);
 
+        // Unified per-voice micro-delay multipliers across 2-Voice & 4-Voice (zero delay jump on switch!)
+        static constexpr double vTimeMult[4] = { 0.76, 1.22, 0.42, 0.64 };
+        const double dV0 = std::clamp(baseMs * vTimeMult[0] * msToSamp, 1.0, maxDel);
+        const double dV1 = std::clamp(baseMs * vTimeMult[1] * msToSamp, 1.0, maxDel);
+
         Output out {};
-        if (!fourVoiceChoir)
-        {
-            const double dV0 = std::clamp(baseMs * 0.72 * msToSamp, 1.0, maxDel);
-            const double dV1 = std::clamp(baseMs * 1.18 * msToSamp, 1.0, maxDel);
-            out.wetSinesL = readDelayLinear(voiceDelayBuf[0], dV0);
-            out.wetSinesR = readDelayLinear(voiceDelayBuf[1], dV1);
+        double sL = readDelayLinear(voiceDelayBuf[0], dV0);
+        double sR = readDelayLinear(voiceDelayBuf[1], dV1);
 
-            out.wetAirL = readDelayLinear(airDelayBuf[0], dAirL1) * airBlend;
-            out.wetAirR = readDelayLinear(airDelayBuf[1], dAirR1) * airBlend;
+        if (fourVoiceBlend > 1e-4)
+        {
+            const double dV2 = std::clamp(baseMs * vTimeMult[2] * msToSamp, 1.0, maxDel);
+            const double dV3 = std::clamp(baseMs * vTimeMult[3] * msToSamp, 1.0, maxDel);
+            const double v2 = readDelayLinear(voiceDelayBuf[2], dV2) * fourVoiceBlend;
+            const double v3 = readDelayLinear(voiceDelayBuf[3], dV3) * fourVoiceBlend;
+            sL += v2 * vGainL[2] + v3 * vGainL[3];
+            sR += v2 * vGainR[2] + v3 * vGainR[3];
         }
-        else
-        {
-            // 4 genuinely independent singer onset timings, panned cleanly AFTER delay!
-            static constexpr double vTimeMult[4] = { 0.76, 1.22, 0.42, 0.64 };
-            double sL = 0.0, sR = 0.0;
-            for (int v = 0; v < kMaxVoices; ++v)
-            {
-                const double dV = std::clamp(baseMs * vTimeMult[v] * msToSamp, 1.0, maxDel);
-                const double delayedVoice = readDelayLinear(voiceDelayBuf[v], dV);
-                sL += delayedVoice * vGainL[v];
-                sR += delayedVoice * vGainR[v];
-            }
-            out.wetSinesL = sL;
-            out.wetSinesR = sR;
+        out.wetSinesL = sL;
+        out.wetSinesR = sR;
 
+        const double airTap1L = readDelayLinear(airDelayBuf[0], dAirL1);
+        const double airTap1R = readDelayLinear(airDelayBuf[1], dAirR1);
+        double airTap2L = 0.0, airTap2R = 0.0;
+        if (fourVoiceBlend > 1e-4)
+        {
             const double dAirL2 = std::clamp((baseMs * 0.44 - modMs * 0.7 * airModVal[1]) * msToSamp, 1.0, maxDel);
             const double dAirR2 = std::clamp((baseMs * 0.62 + modMs * 0.7 * airModVal[0]) * msToSamp, 1.0, maxDel);
-            out.wetAirL = (0.64 * readDelayLinear(airDelayBuf[0], dAirL1)
-                         + 0.44 * readDelayLinear(airDelayBuf[0], dAirL2)) * airBlend;
-            out.wetAirR = (0.64 * readDelayLinear(airDelayBuf[1], dAirR1)
-                         + 0.44 * readDelayLinear(airDelayBuf[1], dAirR2)) * airBlend;
+            airTap2L = readDelayLinear(airDelayBuf[0], dAirL2);
+            airTap2R = readDelayLinear(airDelayBuf[1], dAirR2);
         }
+        const double airW1 = 1.0 + fourVoiceBlend * (0.64 - 1.0);
+        const double airW2 = 0.44 * fourVoiceBlend;
+        out.wetAirL = (airW1 * airTap1L + airW2 * airTap2L) * airBlend;
+        out.wetAirR = (airW1 * airTap1R + airW2 * airTap2R) * airBlend;
 
         delayWritePos = (delayWritePos + 1) & (kDelayBufSize - 1);
         return out;
@@ -408,6 +425,9 @@ private:
     int hopSampleIdx = 0;
     int ctrlCounter = 0;
     bool isJumpHop = false;
+    bool voiceBlendInit = false;
+    double fourVoiceBlend = 0.0;
+    double voiceBlendAlpha = 0.0014;
     SpectralFrame curFrameA, curFrameB;
 
     std::array<double, kSinTableSize + 1> sinTable {};

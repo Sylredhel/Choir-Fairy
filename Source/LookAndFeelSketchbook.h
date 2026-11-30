@@ -214,14 +214,16 @@ public:
 class ChoirFairyMascot : public juce::Component
 {
 public:
-    void updateActivity(float confidenceIn, int voiceModeIn, float widthPctIn, float mixPctIn, float driftPctIn)
+    void updateActivity(float confidenceIn, int voiceModeIn, float widthPctIn, float mixPctIn, float driftPctIn, bool bypassIn = false)
     {
+        isBypassed = bypassIn;
         const float mix01   = juce::jlimit(0.0f, 1.0f, mixPctIn * 0.01f);
         const float width01 = juce::jlimit(0.0f, 1.5f, widthPctIn * 0.01f);
-        const float target  = juce::jlimit(0.0f, 1.0f, confidenceIn * (0.35f + 0.65f * mix01));
+        const float effConf = bypassIn ? 0.0f : confidenceIn;
+        const float target  = juce::jlimit(0.0f, 1.0f, effConf * (0.35f + 0.65f * mix01));
 
         activity   = activity * 0.80f + target * 0.20f;
-        confSmooth = confSmooth * 0.82f + confidenceIn * 0.18f;
+        confSmooth = confSmooth * 0.82f + effConf * 0.18f;
         widthSm    = widthSm * 0.84f + width01 * 0.16f;
         mixSm      = mixSm * 0.84f + mix01 * 0.16f;
         driftSm    = driftSm * 0.85f + juce::jlimit(0.0f, 1.0f, driftPctIn * 0.01f) * 0.15f;
@@ -450,7 +452,8 @@ public:
         // Caption
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::italic)));
         g.setColour(kGraphiteMid);
-        const juce::String mood = (activity > 0.35f) ? (fourVoices ? "4-voice choir bloom!" : "2-voice tight double!")
+        const juce::String mood = isBypassed           ? "resting (bypassed)..."
+                                : (activity > 0.35f)   ? (fourVoices ? "4-voice choir bloom!" : "2-voice tight double!")
                                 : (confSmooth > 0.22f) ? "harmonizing f0..."
                                                        : "waiting for melody...";
         g.drawText(mood, static_cast<int>(b.getX() + 6), static_cast<int>(b.getBottom() - 19),
@@ -466,6 +469,7 @@ private:
     float singPhase  = 0.0f;
     float notePhase  = 0.0f;
     bool  fourVoices = true;
+    bool  isBypassed = false;
 };
 
 /**
@@ -581,9 +585,10 @@ public:
             {
                 const float t = static_cast<float>(i) / static_cast<float>(numPts);
                 const float f = std::exp(logMin + t * (logMax - logMin));
-                const float binF = f * static_cast<float>(ChoirFairyAudioProcessor::kFftSize) / std::max(sampleRate, 8000.0f);
-                const int b0 = juce::jlimit(1, kBins - 2, static_cast<int>(binF));
-                const float frac = binF - static_cast<float>(b0);
+                const float binF = juce::jlimit(1.0f, static_cast<float>(kBins - 2),
+                                                f * static_cast<float>(ChoirFairyAudioProcessor::kFftSize) / std::max(sampleRate, 8000.0f));
+                const int b0 = static_cast<int>(binF);
+                const float frac = juce::jlimit(0.0f, 1.0f, binF - static_cast<float>(b0));
                 const float db = dbArr[static_cast<size_t>(b0)] * (1.0f - frac)
                                + dbArr[static_cast<size_t>(b0 + 1)] * frac;
 
@@ -619,6 +624,7 @@ public:
         if (confidence > 0.10f)
         {
             g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
+            float lastLblRight = -1e6f;
             for (int k = 0; k < activeHarms; ++k)
             {
                 const float hkFreq = trackedF0 * static_cast<float>(k + 1);
@@ -637,12 +643,14 @@ public:
                 g.setColour(pCol.withAlpha(0.76f * confidence));
                 g.fillRect(hx - barW * 0.5f, hy, barW, std::max(0.0f, plot.getBottom() - hy));
 
-                if (k == 0 || k == 1 || k == 2 || k == 4 || k == 9 || k == 14 || k == activeHarms - 1)
+                if ((k == 0 || k == 1 || k == 2 || k == 4 || k == 9 || k == 14 || k == activeHarms - 1)
+                    && (hx - 11.0f >= lastLblRight))
                 {
                     g.setColour(pCol.darker(0.15f).withAlpha(0.94f * confidence));
                     g.drawText("H" + juce::String(k + 1),
                                static_cast<int>(hx - 12), static_cast<int>(plot.getY() + 1), 24, 11,
                                juce::Justification::centred);
+                    lastLblRight = hx + 11.0f;
                 }
             }
         }
@@ -656,14 +664,17 @@ public:
             g.drawDashedLine(juce::Line<float>(xx, plot.getY() + 13.0f, xx, plot.getBottom()),
                              dashes, 2, 1.15f);
             g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
-            g.drawText("LIN AIR >", static_cast<int>(xx + 3), static_cast<int>(plot.getY() + 14), 52, 11,
-                       juce::Justification::centredLeft);
+            const bool flipLeft = (xx + 56.0f > plot.getRight());
+            g.drawText("LIN AIR >",
+                       static_cast<int>(flipLeft ? (xx - 55.0f) : (xx + 3.0f)),
+                       static_cast<int>(plot.getY() + 14), 52, 11,
+                       flipLeft ? juce::Justification::centredRight : juce::Justification::centredLeft);
         }
 
         // 6. Live Surgical Pitch-Tracking Low-Cut Curve
         if (slopeIndex > 0)
         {
-            const bool isBrick = (slopeIndex == 7);
+            const bool isBrick = (slopeIndex == 7 && phaseMode == 0);
             static constexpr int orders[6] = { 2, 4, 6, 8, 12, 16 };
             const int order = orders[juce::jlimit(0, 5, slopeIndex - 1)];
 
@@ -700,7 +711,7 @@ public:
             g.strokePath(lcCurve, juce::PathStrokeType(2.1f));
 
             const float cx = freqToX(lowCutHz);
-            const float cy = dbToY(-9.0f);
+            const float cy = dbToY(isBrick ? -12.0f : -9.0f);
             g.setColour(kTerracotta);
             g.fillEllipse(cx - 3.8f, cy - 3.8f, 7.6f, 7.6f);
         }
@@ -764,7 +775,7 @@ private:
 
         fft.performFrequencyOnlyForwardTransform(fftWork.data());
 
-        const float norm = 2.0f / static_cast<float>(N);
+        const float norm = 4.0f / static_cast<float>(N);
         for (int b = 0; b < kBins; ++b)
         {
             const float mag = fftWork[static_cast<size_t>(b)] * norm;
@@ -793,7 +804,7 @@ private:
     std::array<float, kBins> smoothOutDb {};
 
     float sampleRate  = 48000.0f;
-    float latencyMs   = 85.3f;
+    float latencyMs   = 96.0f;
     float trackedF0   = 180.0f;
     float confidence  = 0.0f;
     float lowCutHz    = 60.0f;

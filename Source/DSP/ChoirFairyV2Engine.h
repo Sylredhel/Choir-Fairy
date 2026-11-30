@@ -45,14 +45,15 @@ struct EngineParams
 
     // Utility
     AuditionMode audition = AuditionMode::Normal;
-    double outputGainDb   = 0.0;
+    double outputGainLin  = 1.0;
     bool   bypass         = false;
 };
 
 /**
- * Choir Fairy v2.1 (HQ 1-Hop Lookahead Edition) Core Stereo Engine.
+ * Choir Fairy v2.1.1 (HQ 1-Hop Lookahead Edition) Core Stereo Engine.
  *
- * Total engine latency = EXACTLY N + H samples (4608 @ 44.1/48 kHz = 96.0 ms; 9216 @ 96 kHz = 96.0 ms).
+ * Total engine latency = EXACTLY N + H samples
+ *   (4608 @ 44.1/48 kHz = 96.0 ms; 9216 @ 88.2/96 kHz = 96.0 ms; 18432 @ 176.4/192 kHz = 96.0 ms).
  * 1-hop WOLA lookahead runs non-causal pitch & amplitude glitch cleaning BEFORE WOLA masking,
  * keeping Linear-Phase Low-Cut, Air Crossover, and 4-voice SMS Choir in exact zero-lag alignment.
  */
@@ -64,7 +65,7 @@ public:
     void prepare(double sampleRate)
     {
         fs = std::max(sampleRate, 8000.0);
-        N = (fs > 64000.0) ? 8192 : 4096;
+        N = (fs > 128000.0) ? 16384 : ((fs > 64000.0) ? 8192 : 4096);
         H = N / 8;
         ringLen  = 2 * N;
         ringMask = ringLen - 1;
@@ -106,6 +107,7 @@ public:
         maskAirTotal.assign(static_cast<size_t>(numBins), 0.0);
 
         minPhaseCutAlpha = 1.0 - std::exp(-1.0 / (0.005 * fs));
+        modeFadeAlpha    = 1.0 - std::exp(-1.0 / (0.012 * fs));
 
         reset();
     }
@@ -132,11 +134,23 @@ public:
 
         smsSynth.reset();
         minPhaseLowCut.reset();
-        lastPhaseMode = FilterPhaseMode::LinearPhase;
 
-        smoothLinearLcHz   = 60.0;
-        smoothLinearAirHz  = 3600.0;
-        smoothMinPhaseLcHz = 60.0;
+        smoothLinearLcHz    = 60.0;
+        smoothLinearAirHz   = 3600.0;
+        smoothMinPhaseLcHz  = 60.0;
+        smoothMinPhaseLcLog = std::log(60.0);
+        hopLcLogCur         = std::log(60.0);
+        hopLcLogStep        = 0.0;
+
+        modeStateInit   = false;
+        wasFullBypass   = false;
+        bypassMix       = 0.0;
+        minPhaseMix     = 0.0;
+        audNormW        = 1.0;
+        audWetW         = 0.0;
+        audSinesW       = 0.0;
+        audAirW         = 0.0;
+        lastDelayedMono = 0.0;
 
         lastValidF0    = 180.0;
         liveF0         = 180.0;
@@ -147,13 +161,18 @@ public:
     }
 
     int getLatencySamples() const noexcept { return N + H; }
+    double getLastDelayedMono() const noexcept { return lastDelayedMono; }
 
     inline void processStereoSample(double& left, double& right, const EngineParams& p) noexcept
     {
+        if (!std::isfinite(left))  left  = 0.0;
+        if (!std::isfinite(right)) right = 0.0;
+
         // 1. Read exact (N + H)-sample latency-aligned raw audio and WOLA Linear-Phase outputs
         const int rawReadIdx = (rawPos - (N + H)) & ringMask;
         const double delayedRawL = rawDelayRing[0][static_cast<size_t>(rawReadIdx)];
         const double delayedRawR = rawDelayRing[1][static_cast<size_t>(rawReadIdx)];
+        lastDelayedMono = 0.5 * (delayedRawL + delayedRawR);
 
         const double wolaDryL = olaDryRing[0][static_cast<size_t>(outPos)];
         const double wolaDryR = olaDryRing[1][static_cast<size_t>(outPos)];
@@ -189,76 +208,104 @@ public:
             processHop(p);
         }
 
-        if (p.lowCutPhase != lastPhaseMode)
+        // Click-free mode crossfade weights
+        const double tgtBypass   = p.bypass ? 1.0 : 0.0;
+        const double tgtMinPhase = (p.lowCutPhase == FilterPhaseMode::MinPhase) ? 1.0 : 0.0;
+        const double tgtNorm     = (p.audition == AuditionMode::Normal) ? 1.0 : 0.0;
+        const double tgtWet      = (p.audition == AuditionMode::WetOnly) ? 1.0 : 0.0;
+        const double tgtSines    = (p.audition == AuditionMode::SinesOnly) ? 1.0 : 0.0;
+        const double tgtAir      = (p.audition == AuditionMode::AirOnly) ? 1.0 : 0.0;
+
+        if (!modeStateInit)
         {
-            if (p.lowCutPhase == FilterPhaseMode::MinPhase)
-                minPhaseLowCut.reset();
-            lastPhaseMode = p.lowCutPhase;
+            bypassMix     = tgtBypass;
+            minPhaseMix   = tgtMinPhase;
+            audNormW      = tgtNorm;
+            audWetW       = tgtWet;
+            audSinesW     = tgtSines;
+            audAirW       = tgtAir;
+            modeStateInit = true;
+        }
+        else
+        {
+            bypassMix   += modeFadeAlpha * (tgtBypass   - bypassMix);
+            minPhaseMix += modeFadeAlpha * (tgtMinPhase - minPhaseMix);
+            audNormW    += modeFadeAlpha * (tgtNorm     - audNormW);
+            audWetW     += modeFadeAlpha * (tgtWet      - audWetW);
+            audSinesW   += modeFadeAlpha * (tgtSines    - audSinesW);
+            audAirW     += modeFadeAlpha * (tgtAir      - audAirW);
         }
 
-        // True latency-compensated bypass (zero click / zero timing shift when toggling bypass!)
-        if (p.bypass)
+        // Hop-interpolated Min-Phase Low-Cut cutoff (skip exp when pure LinearPhase)
+        hopLcLogCur += hopLcLogStep;
+        if (minPhaseMix > 1e-5)
         {
+            smoothMinPhaseLcLog += minPhaseCutAlpha * (hopLcLogCur - smoothMinPhaseLcLog);
+            smoothMinPhaseLcHz = std::exp(smoothMinPhaseLcLog);
+        }
+        else
+        {
+            smoothMinPhaseLcLog = hopLcLogCur;
+            smoothMinPhaseLcHz  = liveLowCutHz;
+        }
+
+        // True latency-compensated click-free bypass
+        if (bypassMix >= 0.9999)
+        {
+            if (!wasFullBypass)
+            {
+                minPhaseLowCut.reset();
+                wasFullBypass = true;
+            }
             left  = delayedRawL;
             right = delayedRawR;
             return;
         }
+        wasFullBypass = false;
 
-        // 5. Select Linear-Phase WOLA Low-Cut OR Lookahead-Guided Min-Phase Low-Cut for the Dry path
+        // 5. Select Linear-Phase WOLA Low-Cut OR Lookahead-Guided Min-Phase Low-Cut (click-free blend!)
         double cleanDryL = wolaDryL;
         double cleanDryR = wolaDryR;
-
-        const double logCurMp = std::log(std::max(smoothMinPhaseLcHz, 15.0));
-        const double logTgtMp = std::log(std::max(liveLowCutHz, 15.0));
-        smoothMinPhaseLcHz = std::exp(logCurMp + minPhaseCutAlpha * (logTgtMp - logCurMp));
-
-        if (p.lowCutPhase == FilterPhaseMode::MinPhase)
+        if (minPhaseMix > 1e-5)
         {
-            cleanDryL = delayedRawL;
-            cleanDryR = delayedRawR;
-            minPhaseLowCut.processStereoSample(cleanDryL, cleanDryR, p.lowCutSlope, smoothMinPhaseLcHz);
+            double mpL = delayedRawL;
+            double mpR = delayedRawR;
+            minPhaseLowCut.processStereoSample(mpL, mpR, p.lowCutSlope, smoothMinPhaseLcHz);
+            cleanDryL = wolaDryL * (1.0 - minPhaseMix) + mpL * minPhaseMix;
+            cleanDryR = wolaDryR * (1.0 - minPhaseMix) + mpR * minPhaseMix;
+        }
+        else
+        {
+            minPhaseLowCut.reset();
         }
 
-        // Combine wet harmonic choir + wet timing-offset high-band air & apply M/S Stereo Width
-        double wetL = sOut.wetSinesL + sOut.wetAirL;
-        double wetR = sOut.wetSinesR + sOut.wetAirR;
+        // Apply M/S Stereo Width identically to Sines and Air so SinesOnly + AirOnly == WetOnly!
+        const double width = std::clamp(p.stereoWidth, 0.0, 1.5);
+        const double sMid  = 0.5 * (sOut.wetSinesL + sOut.wetSinesR);
+        const double sSide = 0.5 * (sOut.wetSinesL - sOut.wetSinesR) * width;
+        const double sinesWL = sMid + sSide;
+        const double sinesWR = sMid - sSide;
 
-        const double wMid  = 0.5 * (wetL + wetR);
-        const double wSide = 0.5 * (wetL - wetR) * std::clamp(p.stereoWidth, 0.0, 1.5);
-        wetL = wMid + wSide;
-        wetR = wMid - wSide;
+        const double aMid  = 0.5 * (sOut.wetAirL + sOut.wetAirR);
+        const double aSide = 0.5 * (sOut.wetAirL - sOut.wetAirR) * width;
+        const double airWL = aMid + aSide;
+        const double airWR = aMid - aSide;
 
-        // 6. Audition Routing & Balanced Dry/Wet Mix
-        double outL = 0.0, outR = 0.0;
-        const double mix = std::clamp(p.doublerMix, 0.0, 1.0);
+        const double wetL = sinesWL + airWL;
+        const double wetR = sinesWR + airWR;
 
-        switch (p.audition)
-        {
-            case AuditionMode::Normal:
-            {
-                const double dryGain = 1.0 - 0.35 * mix;
-                const double wetGain = 0.92 * mix;
-                outL = dryGain * cleanDryL + wetGain * wetL;
-                outR = dryGain * cleanDryR + wetGain * wetR;
-                break;
-            }
-            case AuditionMode::WetOnly:
-                outL = wetL;
-                outR = wetR;
-                break;
-            case AuditionMode::SinesOnly:
-                outL = sOut.wetSinesL;
-                outR = sOut.wetSinesR;
-                break;
-            case AuditionMode::AirOnly:
-                outL = sOut.wetAirL;
-                outR = sOut.wetAirR;
-                break;
-        }
+        // 6. Click-free Audition Routing & Balanced Dry/Wet Mix
+        const double mix     = std::clamp(p.doublerMix, 0.0, 1.0);
+        const double dryGain = 1.0 - 0.35 * mix;
+        const double wetGain = 0.92 * mix;
+        const double normL   = dryGain * cleanDryL + wetGain * wetL;
+        const double normR   = dryGain * cleanDryR + wetGain * wetR;
 
-        const double outLin = std::pow(10.0, p.outputGainDb * 0.05);
-        left  = outL * outLin;
-        right = outR * outLin;
+        const double outL = (audNormW * normL + audWetW * wetL + audSinesW * sinesWL + audAirW * airWL) * p.outputGainLin;
+        const double outR = (audNormW * normR + audWetW * wetR + audSinesW * sinesWR + audAirW * airWR) * p.outputGainLin;
+
+        left  = outL * (1.0 - bypassMix) + delayedRawL * bypassMix;
+        right = outR * (1.0 - bypassMix) + delayedRawR * bypassMix;
     }
 
     double getTrackedF0() const noexcept        { return liveF0; }
@@ -334,8 +381,9 @@ private:
                                            floorHz, 1400.0);
         wolaFrame.lowCutHz = std::exp((1.0 - c) * std::log(floorHz) + c * std::log(voicedLc));
 
+        const double airMax      = std::min(14500.0, 0.42 * fs);
         const double voicedAir   = std::clamp((static_cast<double>(p.numHarmonics) + 0.5) * wolaFrame.cleanF0,
-                                              350.0, 14500.0);
+                                              350.0, airMax);
         const double unvoicedAir = 1400.0;
         wolaFrame.airXoverHz = std::exp((1.0 - c) * std::log(unvoicedAir) + c * std::log(voicedAir));
 
@@ -370,6 +418,12 @@ private:
         const SpectralFrame& playEnd   = getQ(-4);
 
         smsSynth.beginHop(playStart, playEnd);
+
+        // Prepare sample-accurate log-interpolated Min-Phase Low-Cut target across this hop
+        const double startLog = std::log(std::max(playStart.lowCutHz, 15.0));
+        const double endLog   = std::log(std::max(playEnd.lowCutHz, 15.0));
+        hopLcLogCur  = startLog;
+        hopLcLogStep = (endLog - startLog) / static_cast<double>(H);
 
         // Publish exact playback-synchronized telemetry to GUI
         liveF0         = playStart.cleanF0;
@@ -527,7 +581,6 @@ private:
     SpectralFrameAnalyzer analyzer;
     SmsChoirSynth smsSynth;
     MinPhaseLowCut minPhaseLowCut;
-    FilterPhaseMode lastPhaseMode = FilterPhaseMode::LinearPhase;
 
     std::vector<double> sqrtHann;
     std::vector<double> inRing[2];
@@ -550,10 +603,24 @@ private:
     std::array<SpectralFrame, kQueueSize> frameQueue {};
     int frameWriteIdx = 0;
 
-    double smoothLinearLcHz   = 60.0;
-    double smoothLinearAirHz  = 3600.0;
-    double smoothMinPhaseLcHz = 60.0;
-    double minPhaseCutAlpha   = 0.004;
+    double smoothLinearLcHz    = 60.0;
+    double smoothLinearAirHz   = 3600.0;
+    double smoothMinPhaseLcHz  = 60.0;
+    double smoothMinPhaseLcLog = 4.094345;
+    double hopLcLogCur         = 4.094345;
+    double hopLcLogStep        = 0.0;
+    double minPhaseCutAlpha    = 0.004;
+    double modeFadeAlpha       = 0.0017;
+
+    bool   modeStateInit   = false;
+    bool   wasFullBypass   = false;
+    double bypassMix       = 0.0;
+    double minPhaseMix     = 0.0;
+    double audNormW        = 1.0;
+    double audWetW         = 0.0;
+    double audSinesW       = 0.0;
+    double audAirW         = 0.0;
+    double lastDelayedMono = 0.0;
 
     double lastValidF0    = 180.0;
     double liveF0         = 180.0;

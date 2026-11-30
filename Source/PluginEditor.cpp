@@ -175,6 +175,19 @@ void ChoirFairyAudioProcessorEditor::mouseEnter(const juce::MouseEvent& e)
 
 void ChoirFairyAudioProcessorEditor::mouseExit(const juce::MouseEvent&)
 {
+    if (auto* comp = getComponentAt(getMouseXYRelative()))
+    {
+        while (comp != nullptr && comp != this)
+        {
+            if (comp->getProperties().contains("hoverTip"))
+            {
+                hoverTipText = comp->getProperties()["hoverTip"].toString();
+                repaint(0, getHeight() - 32, getWidth(), 32);
+                return;
+            }
+            comp = comp->getParentComponent();
+        }
+    }
     hoverTipText = "Hover over any control for a quick guide  |  Tip: Keep FORMANT at 0% for tight doubling, or raise it for a multi-singer choir!";
     repaint(0, getHeight() - 32, getWidth(), 32);
 }
@@ -202,16 +215,19 @@ void ChoirFairyAudioProcessorEditor::openSavePresetDialog()
                         | juce::FileBrowserComponent::canSelectFiles
                         | juce::FileBrowserComponent::warnAboutOverwriting;
 
-    fileChooser->launchAsync(flags, [this](const juce::FileChooser& fc)
+    juce::Component::SafePointer<ChoirFairyAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(flags, [safeThis](const juce::FileChooser& fc)
     {
+        if (safeThis == nullptr)
+            return;
         auto f = fc.getResult();
         if (f != juce::File {})
         {
             auto target = f.hasFileExtension(".xml") ? f : f.withFileExtension(".xml");
-            if (ChoirPresetManager::saveUserPreset(processorRef.apvts, target))
+            if (ChoirPresetManager::saveUserPreset(safeThis->processorRef.apvts, target))
             {
-                hoverTipText = "Saved preset: " + target.getFileName();
-                repaint(0, getHeight() - 32, getWidth(), 32);
+                safeThis->hoverTipText = "Saved preset: " + target.getFileName();
+                safeThis->repaint(0, safeThis->getHeight() - 32, safeThis->getWidth(), 32);
             }
         }
     });
@@ -226,16 +242,19 @@ void ChoirFairyAudioProcessorEditor::openLoadPresetDialog()
     constexpr int flags = juce::FileBrowserComponent::openMode
                         | juce::FileBrowserComponent::canSelectFiles;
 
-    fileChooser->launchAsync(flags, [this](const juce::FileChooser& fc)
+    juce::Component::SafePointer<ChoirFairyAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(flags, [safeThis](const juce::FileChooser& fc)
     {
+        if (safeThis == nullptr)
+            return;
         auto f = fc.getResult();
         if (f.existsAsFile())
         {
-            if (ChoirPresetManager::loadUserPreset(processorRef.apvts, f))
+            if (ChoirPresetManager::loadUserPreset(safeThis->processorRef.apvts, f))
             {
-                presetBox.setText(f.getFileNameWithoutExtension(), juce::dontSendNotification);
-                hoverTipText = "Loaded user preset: " + f.getFileName();
-                repaint(0, getHeight() - 32, getWidth(), 32);
+                safeThis->presetBox.setText(f.getFileNameWithoutExtension(), juce::dontSendNotification);
+                safeThis->hoverTipText = "Loaded user preset: " + f.getFileName();
+                safeThis->repaint(0, safeThis->getHeight() - 32, safeThis->getWidth(), 32);
             }
         }
     });
@@ -255,7 +274,8 @@ void ChoirFairyAudioProcessorEditor::timerCallback()
         voiceModeBox.getSelectedItemIndex(),
         static_cast<float>(widthKnob.getValue()),
         static_cast<float>(mixKnob.getValue()),
-        static_cast<float>(driftKnob.getValue())
+        static_cast<float>(driftKnob.getValue()),
+        bypassBtn.getToggleState()
     );
 }
 
@@ -317,7 +337,7 @@ void ChoirFairyAudioProcessorEditor::paint(juce::Graphics& g)
 
     g.setColour(kWarmGold);
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    g.drawText("v2.1", 204, 26, 36, 16, juce::Justification::centredLeft);
+    g.drawText("v2.1.1", 204, 26, 46, 16, juce::Justification::centredLeft);
 
     // Right Header Spec Pill
     const juce::Rectangle<float> pill(812.0f, 14.0f, 196.0f, 24.0f);
@@ -326,7 +346,7 @@ void ChoirFairyAudioProcessorEditor::paint(juce::Graphics& g)
     drawSketchBox(g, pill, 4.5f, kWarmGold.withAlpha(0.55f));
     g.setColour(kWarmGold.darker(0.22f));
     g.setFont(juce::Font(juce::FontOptions(8.8f, juce::Font::bold)));
-    g.drawText("4096-PT WOLA  |  SMS CHOIR", pill.toNearestInt(), juce::Justification::centred);
+    g.drawText("LOOKAHEAD WOLA  |  SMS CHOIR", pill.toNearestInt(), juce::Justification::centred);
 
     // 3. Three Sketchbook Control Cards
     auto drawCard = [&g](juce::Rectangle<float> r, const juce::String& title, juce::Colour accent)

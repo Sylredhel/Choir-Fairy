@@ -1,5 +1,5 @@
 ============================================================
-Sylredhel - Choir Fairy v2.1
+Sylredhel - Choir Fairy v2.1.1
 Installation Guide (Windows / macOS)
 ============================================================
 

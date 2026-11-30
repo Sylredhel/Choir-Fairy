@@ -42,7 +42,7 @@ public:
         decimFs = fs / static_cast<double>(decimFactor);
 
         // Pre-allocate scratch buffers (100% RT-safe, zero allocations in processBlock!)
-        decimBuf.resize(static_cast<size_t>(N / decimFactor + 8), 0.0);
+        decimBuf.resize(static_cast<size_t>(N / decimFactor + 4), 0.0);
         cmndfBuf.resize(400, 1.0);
         magSpec.resize(static_cast<size_t>(numBins), 0.0);
         logMagSpec.resize(static_cast<size_t>(numBins), -120.0);
@@ -100,7 +100,7 @@ public:
         const double fMin = std::clamp(minF0Hz, 40.0, 400.0);
         const double fMax = std::clamp(maxF0Hz, fMin + 40.0, 1500.0);
 
-        const int decLen = static_cast<int>(decimBuf.size()) - 4;
+        const int decLen = N / decimFactor;
         const int neededSrc = decLen * decimFactor;
         const int srcOffset = std::max(0, (N - neededSrc) / 2);
 
@@ -115,6 +115,8 @@ public:
             for (int m = 0; m < decimFactor; ++m)
                 acc += timeL[base + m] + yinRSign * timeR[base + m];
             const double raw = acc * invDec;
+            if (d == 0)
+                hpPrev = raw;
             const double hp = hpAlpha * (hpSt + raw - hpPrev);
             hpPrev = raw;
             hpSt   = hp;
@@ -122,18 +124,20 @@ public:
         }
 
         // 4. Centered YIN (CMNDF) right around the middle of decimBuf!
-        const int tauMin = std::clamp(static_cast<int>(std::floor(decimFs / fMax)), 6, 360);
-        const int tauMax = std::clamp(static_cast<int>(std::ceil(decimFs / fMin)), tauMin + 2, 380);
-        const int yinWin = std::min(192, std::max(80, decLen - tauMax - 4));
+        const int maxAllowedTau = std::min(380, std::max(16, decLen - 84));
+        const int tauMin = std::clamp(static_cast<int>(std::floor(decimFs / fMax)), 6, maxAllowedTau - 2);
+        const int tauMax = std::clamp(static_cast<int>(std::ceil(decimFs / fMin)), tauMin + 2, maxAllowedTau);
+        const int yinWin = std::clamp(decLen - (tauMax + 1) - 4, 32, 192);
         const int centerIdx = decLen / 2;
         const int halfWin   = yinWin / 2;
 
         cmndfBuf[0] = 1.0;
         double runningSum = 0.0;
-        for (int tau = 1; tau <= tauMax; ++tau)
+        for (int tau = 1; tau <= tauMax + 1; ++tau)
         {
             const int halfTau = tau / 2;
-            const int startA = std::clamp(centerIdx - halfWin - halfTau, 0, decLen - yinWin - tau - 1);
+            const int maxStart = std::max(0, decLen - yinWin - tau - 1);
+            const int startA = std::clamp(centerIdx - halfWin - halfTau, 0, maxStart);
             double sum = 0.0;
             for (int j = 0; j < yinWin; ++j)
             {
@@ -150,11 +154,11 @@ public:
         // Find first strong YIN minimum
         constexpr double yinThresh = 0.22;
         int bestTau = -1;
-        for (int tau = tauMin; tau < tauMax; ++tau)
+        for (int tau = tauMin; tau <= tauMax; ++tau)
         {
             if (cmndfBuf[static_cast<size_t>(tau)] < yinThresh)
             {
-                while (tau + 1 < tauMax && cmndfBuf[static_cast<size_t>(tau + 1)] < cmndfBuf[static_cast<size_t>(tau)])
+                while (tau + 1 <= tauMax && cmndfBuf[static_cast<size_t>(tau + 1)] < cmndfBuf[static_cast<size_t>(tau)])
                     ++tau;
                 bestTau = tau;
                 break;
@@ -173,7 +177,7 @@ public:
             }
         }
 
-        if (bestTau <= 1 || bestTau >= tauMax)
+        if (bestTau <= 1 || bestTau > tauMax)
         {
             outFrame.confidence = 0.0;
             outFrame.partialAmp.fill(0.0);

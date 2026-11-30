@@ -90,6 +90,7 @@ public:
 
     void reset()
     {
+        lastNumStages = 0;
         for (int ch = 0; ch < 2; ++ch)
             for (int st = 0; st < kMaxStages; ++st)
                 stages[ch][st].reset();
@@ -100,7 +101,11 @@ public:
     {
         const int idx = static_cast<int>(slope);
         if (idx <= 0)
+        {
+            if (lastNumStages > 0)
+                reset();
             return;
+        }
 
         // Brickwall in MinPhase maps to 96 dB/oct 16th-order Butterworth (8 stages)
         const int row = std::clamp(idx - 1, 0, 5);
@@ -114,11 +119,20 @@ public:
             { 0.50241929, 0.52249861, 0.56694403, 0.64682178, 0.78815462, 1.06067769, 1.72244710, 5.10114862 }
         };
 
+        const int numStages = stageCounts[row];
+        if (numStages != lastNumStages)
+        {
+            const int fromSt = std::min(numStages, lastNumStages);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int st = fromSt; st < kMaxStages; ++st)
+                    stages[ch][st].reset();
+            lastNumStages = numStages;
+        }
+
         // Compute warping tan() ONCE per sample and share across all cascade stages & both channels
         const double fc = std::clamp(cutoffHz, 12.0, 0.44 * fs);
         const double gShared = std::tan(3.14159265358979323846 * fc * invFs);
 
-        const int numStages = stageCounts[row];
         double l = left;
         double r = right;
         for (int st = 0; st < numStages; ++st)
@@ -136,6 +150,7 @@ public:
 private:
     double fs = 48000.0;
     double invFs = 1.0 / 48000.0;
+    int lastNumStages = 0;
     TptSvf stages[2][kMaxStages];
 };
 
