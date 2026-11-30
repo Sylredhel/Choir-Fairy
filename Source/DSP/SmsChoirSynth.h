@@ -8,8 +8,12 @@ namespace choirfairy2
 {
 
 /**
- * High-speed Lookahead McAulay-Quatieri SMS 2/4-Voice Stereo Choir Synthesizer.
- * Uses a 4096-entry linear-interpolated sine LUT (THD < -135 dB) and hop-cached tilt gains.
+ * High-speed Lookahead McAulay-Quatieri SMS 2/4-Voice Stereo Choir Synthesizer (v2.1).
+ *
+ * Features:
+ *   - 4 independent per-voice micro-delay lines BEFORE stereo panning (zero unintended Haas self-copying!)
+ *   - Continuous Formant Variance (0% = clone studio doubler .. 100% = distinct multi-singer vocal tract timbres)
+ *   - 4096-entry linear-interpolated sine LUT (THD < -135 dB) & hop-cached tilt/formant gains
  */
 class SmsChoirSynth
 {
@@ -64,6 +68,8 @@ public:
         curFrameA = SpectralFrame {};
         curFrameB = SpectralFrame {};
         lastTiltDb = -999.0;
+        cachedFormantVar = -999.0;
+        cachedFormantNHarm = -1;
         tiltGains.fill(1.0);
         vDetRatio.fill(1.0);
         airModVal[0] = 0.0;
@@ -73,9 +79,11 @@ public:
         {
             driftPh[v][0] = 0.7 + 1.6 * v;
             driftPh[v][1] = 1.9 + 1.1 * v;
+            voiceDelayBuf[v].fill(0.0);
+            voiceAmpA[static_cast<size_t>(v)].fill(0.0);
+            voiceAmpB[static_cast<size_t>(v)].fill(0.0);
             for (int k = 0; k < kMaxHarmonics; ++k)
             {
-                // Phase stored normalized in [0 .. kSinTableSize) for branchless LUT lookup!
                 const double ph = std::fmod(0.61803398875 * (k + 1) + 0.271828 * (v + 1), 1.0)
                                 * static_cast<double>(kSinTableSize);
                 phaseMain[v][static_cast<size_t>(k)]  = ph;
@@ -85,7 +93,6 @@ public:
 
         for (int ch = 0; ch < 2; ++ch)
         {
-            sineDelayBuf[ch].fill(0.0);
             airDelayBuf[ch].fill(0.0);
             airModPh[ch] = 0.4 + 2.3 * ch;
         }
@@ -97,6 +104,8 @@ public:
         curFrameA = frameA;
         curFrameB = frameB;
         hopSampleIdx = 0;
+        // Force formant envelope refresh on new frame pair
+        cachedFormantVar = -999.0;
 
         const bool aVoiced = (frameA.confidence > 0.20);
         const bool bVoiced = (frameB.confidence > 0.20);
@@ -122,7 +131,8 @@ public:
                                 double timingMs,
                                 double driftAmount01,
                                 double tiltDb,
-                                double airBlend) noexcept
+                                double airBlend,
+                                double formantVar01) noexcept
     {
         const double t = std::clamp(static_cast<double>(hopSampleIdx) * invH, 0.0, 1.0);
         if (hopSampleIdx < H)
@@ -138,6 +148,16 @@ public:
             const double slope = tiltDb / 18.0;
             for (int k = 0; k < kMaxHarmonics; ++k)
                 tiltGains[static_cast<size_t>(k)] = std::pow(10.0, (slope * std::log2(static_cast<double>(k + 1))) * 0.05);
+        }
+
+        // Recompute per-voice formant-shifted spectral envelopes when hop or formantVar changes
+        const double fVar = std::clamp(formantVar01, 0.0, 1.0);
+        if (std::abs(fVar - cachedFormantVar) > 0.002 || nHarm != cachedFormantNHarm)
+        {
+            cachedFormantVar   = fVar;
+            cachedFormantNHarm = nHarm;
+            buildVoiceFormantTable(curFrameA, fVar, nHarm, voiceAmpA);
+            buildVoiceFormantTable(curFrameB, fVar, nHarm, voiceAmpB);
         }
 
         static constexpr double vDetScale[4] = { -1.0,  1.0, -0.42,  0.46 };
@@ -173,97 +193,111 @@ public:
         const double fadeIn  = isJumpHop ? (0.5 - 0.5 * fastCosPi(t)) : t;
         const double fadeOut = 1.0 - fadeIn;
 
-        double rawL = 0.0;
-        double rawR = 0.0;
+        double voiceOut[kMaxVoices] = { 0.0, 0.0, 0.0, 0.0 };
 
         for (int k = 0; k < nHarm; ++k)
         {
             const size_t ku = static_cast<size_t>(k);
-            const double aA = curFrameA.partialAmp[ku];
-            const double aB = curFrameB.partialAmp[ku];
-            if (aA <= 1e-6 && aB <= 1e-6)
-                continue;
-
             const double tGain = tiltGains[ku] * voiceNorm;
 
             if (!isJumpHop)
             {
                 const double fBase = curFrameA.partialFreq[ku] + t * (curFrameB.partialFreq[ku] - curFrameA.partialFreq[ku]);
-                const double amp   = (aA + t * (aB - aA)) * tGain;
 
                 for (int v = 0; v < numVoices; ++v)
                 {
-                    const double fV = std::min(fBase * vDetRatio[static_cast<size_t>(v)], maxFreq);
-                    double ph = phaseMain[static_cast<size_t>(v)][ku] + fV * tableScale;
-                    if (ph >= static_cast<double>(kSinTableSize)) ph -= static_cast<double>(kSinTableSize);
-                    phaseMain[static_cast<size_t>(v)][ku] = ph;
+                    const size_t vu = static_cast<size_t>(v);
+                    const double aA = voiceAmpA[vu][ku];
+                    const double aB = voiceAmpB[vu][ku];
+                    if (aA <= 1e-6 && aB <= 1e-6)
+                        continue;
 
-                    const double s = amp * fastSinLut(ph);
-                    rawL += s * vGainL[v];
-                    rawR += s * vGainR[v];
+                    const double amp = (aA + t * (aB - aA)) * tGain;
+                    const double fV = std::min(fBase * vDetRatio[vu], maxFreq);
+                    double ph = phaseMain[vu][ku] + fV * tableScale;
+                    if (ph >= static_cast<double>(kSinTableSize)) ph -= static_cast<double>(kSinTableSize);
+                    phaseMain[vu][ku] = ph;
+
+                    voiceOut[v] += amp * fastSinLut(ph);
                 }
             }
             else
             {
-                const double fOld   = curFrameA.partialFreq[ku];
-                const double fNew   = curFrameB.partialFreq[ku];
-                const double ampOld = aA * fadeOut * tGain;
-                const double ampNew = aB * fadeIn  * tGain;
+                const double fOld = curFrameA.partialFreq[ku];
+                const double fNew = curFrameB.partialFreq[ku];
 
                 for (int v = 0; v < numVoices; ++v)
                 {
-                    const double ratio = vDetRatio[static_cast<size_t>(v)];
+                    const size_t vu = static_cast<size_t>(v);
+                    const double ampOld = voiceAmpA[vu][ku] * fadeOut * tGain;
+                    const double ampNew = voiceAmpB[vu][ku] * fadeIn  * tGain;
+                    if (ampOld <= 1e-6 && ampNew <= 1e-6)
+                        continue;
+
+                    const double ratio = vDetRatio[vu];
                     double s = 0.0;
                     if (ampOld > 1e-6)
                     {
                         const double fVO = std::min(fOld * ratio, maxFreq);
-                        double phD = phaseDeath[static_cast<size_t>(v)][ku] + fVO * tableScale;
+                        double phD = phaseDeath[vu][ku] + fVO * tableScale;
                         if (phD >= static_cast<double>(kSinTableSize)) phD -= static_cast<double>(kSinTableSize);
-                        phaseDeath[static_cast<size_t>(v)][ku] = phD;
+                        phaseDeath[vu][ku] = phD;
                         s += ampOld * fastSinLut(phD);
                     }
                     if (ampNew > 1e-6)
                     {
                         const double fVN = std::min(fNew * ratio, maxFreq);
-                        double phM = phaseMain[static_cast<size_t>(v)][ku] + fVN * tableScale;
+                        double phM = phaseMain[vu][ku] + fVN * tableScale;
                         if (phM >= static_cast<double>(kSinTableSize)) phM -= static_cast<double>(kSinTableSize);
-                        phaseMain[static_cast<size_t>(v)][ku] = phM;
+                        phaseMain[vu][ku] = phM;
                         s += ampNew * fastSinLut(phM);
                     }
-                    rawL += s * vGainL[v];
-                    rawR += s * vGainR[v];
+                    voiceOut[v] += s;
                 }
             }
         }
 
-        // Write into stereo micro-delay lines
-        sineDelayBuf[0][static_cast<size_t>(delayWritePos)] = rawL;
-        sineDelayBuf[1][static_cast<size_t>(delayWritePos)] = rawR;
-        airDelayBuf[0][static_cast<size_t>(delayWritePos)]  = airInL;
-        airDelayBuf[1][static_cast<size_t>(delayWritePos)]  = airInR;
+        // Write each voice into its OWN independent micro-delay buffer BEFORE stereo panning!
+        for (int v = 0; v < kMaxVoices; ++v)
+            voiceDelayBuf[v][static_cast<size_t>(delayWritePos)] = voiceOut[v];
+
+        airDelayBuf[0][static_cast<size_t>(delayWritePos)] = airInL;
+        airDelayBuf[1][static_cast<size_t>(delayWritePos)] = airInR;
 
         const double baseMs = std::clamp(timingMs, 0.5, 42.0);
         const double maxDel = static_cast<double>(kDelayBufSize - 4);
         const double msToSamp = 0.001 * fs;
-
-        const double dSineL = std::clamp(baseMs * 0.72 * msToSamp, 1.0, maxDel);
-        const double dSineR = std::clamp(baseMs * 1.18 * msToSamp, 1.0, maxDel);
 
         const double modMs = 0.50 * driftAmount01;
         const double dAirL1 = std::clamp((baseMs * 0.76 + modMs * airModVal[0]) * msToSamp, 1.0, maxDel);
         const double dAirR1 = std::clamp((baseMs * 1.22 + modMs * airModVal[1]) * msToSamp, 1.0, maxDel);
 
         Output out {};
-        out.wetSinesL = readDelayLinear(sineDelayBuf[0], dSineL);
-        out.wetSinesR = readDelayLinear(sineDelayBuf[1], dSineR);
-
         if (!fourVoiceChoir)
         {
+            const double dV0 = std::clamp(baseMs * 0.72 * msToSamp, 1.0, maxDel);
+            const double dV1 = std::clamp(baseMs * 1.18 * msToSamp, 1.0, maxDel);
+            out.wetSinesL = readDelayLinear(voiceDelayBuf[0], dV0);
+            out.wetSinesR = readDelayLinear(voiceDelayBuf[1], dV1);
+
             out.wetAirL = readDelayLinear(airDelayBuf[0], dAirL1) * airBlend;
             out.wetAirR = readDelayLinear(airDelayBuf[1], dAirR1) * airBlend;
         }
         else
         {
+            // 4 genuinely independent singer onset timings, panned cleanly AFTER delay!
+            static constexpr double vTimeMult[4] = { 0.76, 1.22, 0.42, 0.64 };
+            double sL = 0.0, sR = 0.0;
+            for (int v = 0; v < kMaxVoices; ++v)
+            {
+                const double dV = std::clamp(baseMs * vTimeMult[v] * msToSamp, 1.0, maxDel);
+                const double delayedVoice = readDelayLinear(voiceDelayBuf[v], dV);
+                sL += delayedVoice * vGainL[v];
+                sR += delayedVoice * vGainR[v];
+            }
+            out.wetSinesL = sL;
+            out.wetSinesR = sR;
+
             const double dAirL2 = std::clamp((baseMs * 0.44 - modMs * 0.7 * airModVal[1]) * msToSamp, 1.0, maxDel);
             const double dAirR2 = std::clamp((baseMs * 0.62 + modMs * 0.7 * airModVal[0]) * msToSamp, 1.0, maxDel);
             out.wetAirL = (0.64 * readDelayLinear(airDelayBuf[0], dAirL1)
@@ -277,6 +311,73 @@ public:
     }
 
 private:
+    static void buildVoiceFormantTable(const SpectralFrame& fr,
+                                       double formantVar01,
+                                       int nHarm,
+                                       std::array<std::array<double, kMaxHarmonics>, kMaxVoices>& dest) noexcept
+    {
+        if (formantVar01 <= 1e-4)
+        {
+            for (int v = 0; v < kMaxVoices; ++v)
+                dest[static_cast<size_t>(v)] = fr.partialAmp;
+            return;
+        }
+
+        // Per-voice vocal-tract length shift directions (warmer/deeper vs brighter/higher formants)
+        static constexpr double vFormDir[4] = { -1.0, 0.92, -0.45, 0.52 };
+
+        double origE = 0.0;
+        for (int k = 0; k < nHarm; ++k)
+        {
+            const double a = fr.partialAmp[static_cast<size_t>(k)];
+            origE += a * a;
+        }
+
+        const int maxIdx = std::max(0, nHarm - 1);
+        for (int v = 0; v < kMaxVoices; ++v)
+        {
+            const size_t vu = static_cast<size_t>(v);
+            dest[vu].fill(0.0);
+
+            const double alpha = std::pow(2.0, vFormDir[v] * formantVar01 * 0.24);
+            const double invAlpha = 1.0 / alpha;
+
+            double newE = 0.0;
+            for (int k = 0; k < nHarm; ++k)
+            {
+                // Resample vocal-tract spectral envelope E(f) at f_src = ((k + 1) * f0) / alpha
+                const double idxSrc = static_cast<double>(k + 1) * invAlpha - 1.0;
+                double val = 0.0;
+                if (idxSrc <= 0.0)
+                {
+                    val = fr.partialAmp[0];
+                }
+                else if (idxSrc >= static_cast<double>(maxIdx))
+                {
+                    const double over = idxSrc - static_cast<double>(maxIdx);
+                    val = fr.partialAmp[static_cast<size_t>(maxIdx)] * std::max(0.0, 1.0 - 0.35 * over);
+                }
+                else
+                {
+                    const int i0 = static_cast<int>(idxSrc);
+                    const double frac = idxSrc - static_cast<double>(i0);
+                    val = fr.partialAmp[static_cast<size_t>(i0)] * (1.0 - frac)
+                        + fr.partialAmp[static_cast<size_t>(i0 + 1)] * frac;
+                }
+                dest[vu][static_cast<size_t>(k)] = val;
+                newE += val * val;
+            }
+
+            // Preserve RMS loudness across formant shifts so sweeping 0..100% stays level-matched
+            if (origE > 1e-12 && newE > 1e-12)
+            {
+                const double norm = std::clamp(std::sqrt(origE / newE), 0.65, 1.55);
+                for (int k = 0; k < nHarm; ++k)
+                    dest[vu][static_cast<size_t>(k)] *= norm;
+            }
+        }
+    }
+
     inline double fastSinLut(double phaseNorm) const noexcept
     {
         const int i0 = static_cast<int>(phaseNorm) & kSinTableMask;
@@ -286,7 +387,6 @@ private:
 
     inline double fastCosPi(double t01) const noexcept
     {
-        // cos(pi * t) = sin(pi/2 + pi * t) -> phaseNorm = (0.25 + 0.5*t) * kSinTableSize
         return fastSinLut((0.25 + 0.5 * t01) * static_cast<double>(kSinTableSize));
     }
 
@@ -313,7 +413,11 @@ private:
     std::array<double, kSinTableSize + 1> sinTable {};
     std::array<double, kMaxHarmonics> tiltGains {};
     double lastTiltDb = -999.0;
+    double cachedFormantVar = -999.0;
+    int    cachedFormantNHarm = -1;
 
+    std::array<std::array<double, kMaxHarmonics>, kMaxVoices> voiceAmpA {};
+    std::array<std::array<double, kMaxHarmonics>, kMaxVoices> voiceAmpB {};
     std::array<std::array<double, kMaxHarmonics>, kMaxVoices> phaseMain {};
     std::array<std::array<double, kMaxHarmonics>, kMaxVoices> phaseDeath {};
     std::array<double, kMaxVoices> vDetRatio {};
@@ -324,7 +428,7 @@ private:
     double airModInc[2] {};
     double airModVal[2] {};
 
-    std::array<double, kDelayBufSize> sineDelayBuf[2] {};
+    std::array<double, kDelayBufSize> voiceDelayBuf[kMaxVoices] {};
     std::array<double, kDelayBufSize> airDelayBuf[2] {};
     int delayWritePos = 0;
 };

@@ -8,26 +8,27 @@ ChoirFairyAudioProcessor::ChoirFairyAudioProcessor()
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, nullptr, "ChoirFairyV2Params", createParameterLayout())
 {
-    pMinF0     = apvts.getRawParameterValue("minF0");
-    pMaxF0     = apvts.getRawParameterValue("maxF0");
-    pSlope     = apvts.getRawParameterValue("lowCutSlope");
-    pPhaseMode = apvts.getRawParameterValue("lowCutPhase");
-    pOffsetSt  = apvts.getRawParameterValue("lowCutOffset");
-    pFloorHz   = apvts.getRawParameterValue("lowCutFloor");
+    pMinF0      = apvts.getRawParameterValue("minF0");
+    pMaxF0      = apvts.getRawParameterValue("maxF0");
+    pSlope      = apvts.getRawParameterValue("lowCutSlope");
+    pPhaseMode  = apvts.getRawParameterValue("lowCutPhase");
+    pOffsetSt   = apvts.getRawParameterValue("lowCutOffset");
+    pFloorHz    = apvts.getRawParameterValue("lowCutFloor");
 
-    pVoiceMode = apvts.getRawParameterValue("voiceMode");
-    pNumHarm   = apvts.getRawParameterValue("numHarmonics");
-    pDetune    = apvts.getRawParameterValue("detuneCents");
-    pTiming    = apvts.getRawParameterValue("timingMs");
-    pDrift     = apvts.getRawParameterValue("driftPct");
-    pAirBlend  = apvts.getRawParameterValue("airBlendPct");
-    pTilt      = apvts.getRawParameterValue("tiltDb");
-    pWidth     = apvts.getRawParameterValue("widthPct");
-    pMix       = apvts.getRawParameterValue("doublerMixPct");
+    pVoiceMode  = apvts.getRawParameterValue("voiceMode");
+    pNumHarm    = apvts.getRawParameterValue("numHarmonics");
+    pDetune     = apvts.getRawParameterValue("detuneCents");
+    pTiming     = apvts.getRawParameterValue("timingMs");
+    pDrift      = apvts.getRawParameterValue("driftPct");
+    pAirBlend   = apvts.getRawParameterValue("airBlendPct");
+    pTilt       = apvts.getRawParameterValue("tiltDb");
+    pFormantVar = apvts.getRawParameterValue("formantVarPct");
+    pWidth      = apvts.getRawParameterValue("widthPct");
+    pMix        = apvts.getRawParameterValue("doublerMixPct");
 
-    pAudition  = apvts.getRawParameterValue("audition");
-    pOutGain   = apvts.getRawParameterValue("outGain");
-    pBypass    = apvts.getRawParameterValue("bypass");
+    pAudition   = apvts.getRawParameterValue("audition");
+    pOutGain    = apvts.getRawParameterValue("outGain");
+    pBypass     = apvts.getRawParameterValue("bypass");
 
     for (auto& a : harmAmpAtomic)
         a.store(0.0f, std::memory_order_relaxed);
@@ -82,6 +83,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoirFairyAudioProcessor::cr
         juce::ParameterID { "tiltDb", 1 }, "Harmonic Tilt",
         juce::NormalisableRange<float>(-6.0f, 6.0f, 0.1f), -1.5f));
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "formantVarPct", 1 }, "Formant Var",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 0.0f));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "widthPct", 1 }, "Stereo Width",
         juce::NormalisableRange<float>(0.0f, 150.0f, 1.0f), 115.0f));
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
@@ -109,7 +113,7 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     engine.prepare(fs);
     const int lat = engine.getLatencySamples();
     latencyAtomic.store(lat, std::memory_order_relaxed);
-    setLatencySamples(lat); // Exact DAW PDC compensation (4096 @ 48kHz = 85.3ms)
+    setLatencySamples(lat); // Exact DAW PDC compensation (4608 @ 48kHz = 96.0ms)
 
     inputScope.reset();
     outputScope.reset();
@@ -122,6 +126,7 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     smDrift.reset(fs, rampSec);
     smAirBlend.reset(fs, rampSec);
     smTilt.reset(fs, rampSec);
+    smFormantVar.reset(fs, rampSec);
     smWidth.reset(fs, rampSec);
     smMix.reset(fs, rampSec);
     smOutGain.reset(fs, rampSec);
@@ -133,6 +138,7 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     smDrift.setCurrentAndTargetValue(pDrift->load() * 0.01);
     smAirBlend.setCurrentAndTargetValue(pAirBlend->load() * 0.01);
     smTilt.setCurrentAndTargetValue(pTilt->load());
+    smFormantVar.setCurrentAndTargetValue(pFormantVar->load() * 0.01);
     smWidth.setCurrentAndTargetValue(pWidth->load() * 0.01);
     smMix.setCurrentAndTargetValue(pMix->load() * 0.01);
     smOutGain.setCurrentAndTargetValue(pOutGain->load());
@@ -177,6 +183,7 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
     smDrift.setTargetValue(pDrift->load() * 0.01);
     smAirBlend.setTargetValue(pAirBlend->load() * 0.01);
     smTilt.setTargetValue(pTilt->load());
+    smFormantVar.setTargetValue(pFormantVar->load() * 0.01);
     smWidth.setTargetValue(pWidth->load() * 0.01);
     smMix.setTargetValue(pMix->load() * 0.01);
     smOutGain.setTargetValue(pOutGain->load());
@@ -206,6 +213,7 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
         p.driftAmount    = smDrift.getNextValue();
         p.airBlend       = smAirBlend.getNextValue();
         p.tiltDb         = smTilt.getNextValue();
+        p.formantVar     = smFormantVar.getNextValue();
         p.stereoWidth    = smWidth.getNextValue();
         p.doublerMix     = smMix.getNextValue();
         p.outputGainDb   = smOutGain.getNextValue();

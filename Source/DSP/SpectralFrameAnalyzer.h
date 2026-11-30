@@ -22,13 +22,11 @@ struct SpectralFrame
 };
 
 /**
- * High-precision centered frame analyzer (11.7 Hz/bin across 44.1..96 kHz).
+ * High-precision centered stereo frame analyzer (11.7 Hz/bin across 44.1..96 kHz).
  *
- * Combines:
- *   1. Centered Decimated YIN (CMNDF) on the middle ~36 ms of the 4096/8192-sample frame
- *   2. Exact 4096/8192-pt FFT Harmonic Energy Verification (kills octave errors!)
- *   3. Multi-harmonic weighted sub-bin log-parabolic f0 refinement (< 0.5 cent accuracy!)
- *   4. Per-partial frequency f_k & amplitude A_k extraction with prominence gating
+ * Uses stereo power magnitude sqrt(0.5*(|L|^2 + |R|^2)) and anti-cancellation YIN fallback
+ * so wide/out-of-phase stereo signals never drop out, plus both octave-up (2*f0) and
+ * octave-down (0.5*f0) spectral harmonic verification.
  */
 class SpectralFrameAnalyzer
 {
@@ -51,43 +49,52 @@ public:
     }
 
     /**
-     * Analyze a centered N-sample mono time-domain frame & its pre-computed Hann-windowed FFT spectrum.
-     * Note: `monoRe`/`monoIm` is the forward FFT of `monoTime * sqrtHann * sqrtHann` (= Hann-windowed).
+     * Analyze a centered N-sample stereo time-domain frame & its pre-computed Hann-windowed stereo spectra.
      */
-    void analyzeFrame(const double* monoTime,
-                      const double* monoSpecRe,
-                      const double* monoSpecIm,
+    void analyzeFrame(const double* timeL, const double* timeR,
+                      const double* hannReL, const double* hannImL,
+                      const double* hannReR, const double* hannImR,
                       double minF0Hz, double maxF0Hz,
                       int numHarmonics,
                       SpectralFrame& outFrame) noexcept
     {
-        // 1. Compute calibrated single-sided amplitude & log-magnitude spectra
-        //    Hann window coherent gain = 0.5 -> scale = 4.0 / N
+        // 1. Compute calibrated single-sided stereo power amplitude & log-magnitude spectra
         const double ampScale = 4.0 / static_cast<double>(N);
         for (int b = 0; b < numBins; ++b)
         {
-            const double m = std::hypot(monoSpecRe[b], monoSpecIm[b]) * ampScale;
+            const double mL = std::hypot(hannReL[b], hannImL[b]) * ampScale;
+            const double mR = std::hypot(hannReR[b], hannImR[b]) * ampScale;
+            const double m  = std::sqrt(0.5 * (mL * mL + mR * mR));
             magSpec[static_cast<size_t>(b)]    = m;
             logMagSpec[static_cast<size_t>(b)] = std::log(std::max(m, 1e-12));
         }
 
-        // 2. Check center-window RMS energy (silence gate ~ -58 dBFS)
+        // 2. Center-window stereo power RMS silence gate (~ -58 dBFS) & anti-cancellation YIN polarity
         const int halfN = N / 2;
         const int centerStart = halfN - (N / 4);
         const int centerLen   = N / 2;
-        double energy = 0.0;
+        double powerStereo = 0.0;
+        double sumEnergy   = 0.0;
+        double diffEnergy  = 0.0;
         for (int i = 0; i < centerLen; ++i)
         {
-            const double s = monoTime[centerStart + i];
-            energy += s * s;
+            const double sL = timeL[centerStart + i];
+            const double sR = timeR[centerStart + i];
+            powerStereo += 0.5 * (sL * sL + sR * sR);
+            const double mSum  = 0.5 * (sL + sR);
+            const double mDiff = 0.5 * (sL - sR);
+            sumEnergy  += mSum  * mSum;
+            diffEnergy += mDiff * mDiff;
         }
-        const double rms = std::sqrt(energy / static_cast<double>(centerLen));
+        const double rms = std::sqrt(powerStereo / static_cast<double>(centerLen));
         if (rms < 0.0012)
         {
             outFrame.confidence = 0.0;
             outFrame.partialAmp.fill(0.0);
             return;
         }
+
+        const double yinRSign = (sumEnergy >= 0.45 * diffEnergy) ? 1.0 : -1.0;
 
         // 3. Decimate the centered portion with simple boxcar anti-aliasing + DC/sub-rumble removal
         const double fMin = std::clamp(minF0Hz, 40.0, 400.0);
@@ -97,17 +104,16 @@ public:
         const int neededSrc = decLen * decimFactor;
         const int srcOffset = std::max(0, (N - neededSrc) / 2);
 
-        // 1-pole sub-rumble HPF at 0.72 * fMin during decimation so 50/60 Hz hum never fools YIN
         const double hpAlpha = std::exp(-6.283185307179586 * std::clamp(fMin * 0.72, 28.0, 240.0) / decimFs);
         double hpSt = 0.0, hpPrev = 0.0;
-        const double invDec = 1.0 / static_cast<double>(decimFactor);
+        const double invDec = 0.5 / static_cast<double>(decimFactor);
 
         for (int d = 0; d < decLen; ++d)
         {
             double acc = 0.0;
             const int base = srcOffset + d * decimFactor;
             for (int m = 0; m < decimFactor; ++m)
-                acc += monoTime[base + m];
+                acc += timeL[base + m] + yinRSign * timeR[base + m];
             const double raw = acc * invDec;
             const double hp = hpAlpha * (hpSt + raw - hpPrev);
             hpPrev = raw;
@@ -185,8 +191,7 @@ public:
 
         double candF0 = std::clamp(decimFs / std::max(refinedTau, 2.0), fMin, fMax);
 
-        // 5. Hybrid Spectral Harmonic Verification (Eliminates sub-octave & double-octave errors!)
-        //    Compare candF0 against 2*candF0 (if in range) and 0.5*candF0 (if in range)
+        // 5. Hybrid Spectral Harmonic Verification (Eliminates BOTH octave-up and octave-down errors!)
         auto harmonicScore = [&](double fTest) -> double
         {
             double oddEnergy = 0.0, evenEnergy = 0.0, valleyEnergy = 0.0;
@@ -202,19 +207,30 @@ public:
                 valleyEnergy += vl * w;
             }
             const double totalHarm = oddEnergy + evenEnergy;
-            // Penalize phantom sub-octaves where odd harmonics (H1, H3, H5) are practically absent!
             const double oddRatio = oddEnergy / std::max(totalHarm, 1e-9);
             const double snrBonus = totalHarm / std::max(valleyEnergy + 1e-5, 1e-5);
             return totalHarm * (0.35 + 0.65 * std::min(1.0, oddRatio * 2.4)) * std::min(snrBonus, 12.0);
         };
 
         const double scoreBase = harmonicScore(candF0);
+        bool shiftedUp = false;
         if (candF0 * 2.0 <= fMax)
         {
             const double magH1 = localPeakMag(candF0, 0.22 * candF0);
             const double magH2 = localPeakMag(candF0 * 2.0, 0.22 * candF0);
             if (magH1 < 0.22 * magH2 && harmonicScore(candF0 * 2.0) > scoreBase * 1.15)
+            {
                 candF0 *= 2.0;
+                shiftedUp = true;
+            }
+        }
+        if (!shiftedUp && candF0 * 0.5 >= fMin)
+        {
+            const double halfF0 = candF0 * 0.5;
+            const double magSub = localPeakMag(halfF0, 0.22 * halfF0);
+            const double magCur = localPeakMag(candF0, 0.22 * candF0);
+            if (magSub > 0.28 * magCur && harmonicScore(halfF0) > scoreBase * 1.12)
+                candF0 = halfF0;
         }
 
         const double bestCmndf = cmndfBuf[static_cast<size_t>(bestTau)];
@@ -238,7 +254,6 @@ public:
             measurePartial(fkGuess, candF0, fkMeas, ampMeas, prom);
             if (prom > 2.2 && ampMeas > 1e-4)
             {
-                // Weight higher clean harmonics strongly since df/k shrinks error by 1/k!
                 const double w = ampMeas * static_cast<double>(k) * std::min(prom, 10.0);
                 f0Num += w * (fkMeas / static_cast<double>(k));
                 f0Den += w;
@@ -265,14 +280,11 @@ public:
             double fkMeas = idealFreq, cleanAmp = 0.0, prominence = 0.0;
             measurePartial(idealFreq, refinedF0, fkMeas, cleanAmp, prominence);
 
-            // Keep organic acoustic partial deviation within +/- 22 cents of k*f0;
-            // smoothly lock weak/noisy partials back to exact harmonic grid
             const double maxDev = idealFreq * 0.0128; // ~22 cents
             const double clampedFk = std::clamp(fkMeas, idealFreq - maxDev, idealFreq + maxDev);
             const double trust = std::clamp((prominence - 1.5) / 2.5, 0.0, 1.0);
 
             outFrame.partialFreq[static_cast<size_t>(k)] = idealFreq + trust * (clampedFk - idealFreq);
-            // Prominence gate suppresses inter-harmonic broadband breath from whistling as fake sines!
             const double promGate = std::clamp((prominence - 1.15) / 1.15, 0.0, 1.0);
             outFrame.partialAmp[static_cast<size_t>(k)]  = cleanAmp * promGate * conf;
         }
@@ -289,10 +301,6 @@ private:
         return best;
     }
 
-    /**
-     * Sub-bin log-parabolic peak frequency & noise-floored amplitude measurement for one partial.
-     * Log-magnitude parabolic interpolation is mathematically near-exact for Hann mainlobes!
-     */
     void measurePartial(double targetHz, double f0Hz,
                         double& freqOut, double& cleanAmpOut, double& prominenceOut) const noexcept
     {
@@ -311,7 +319,6 @@ private:
             }
         }
 
-        // Log-magnitude quadratic interpolation
         const double l0 = logMagSpec[static_cast<size_t>(peakBin - 1)];
         const double l1 = logMagSpec[static_cast<size_t>(peakBin)];
         const double l2 = logMagSpec[static_cast<size_t>(peakBin + 1)];
@@ -328,7 +335,6 @@ private:
 
         freqOut = (static_cast<double>(peakBin) + delta) * binHz;
 
-        // Measure local inter-harmonic valley noise floor halfway to adjacent harmonics
         const int vL = std::clamp(static_cast<int>(std::round((targetHz - 0.5 * f0Hz) / binHz)), 1, numBins - 2);
         const int vR = std::clamp(static_cast<int>(std::round((targetHz + 0.5 * f0Hz) / binHz)), 1, numBins - 2);
         const double valley = 0.5 * (magSpec[static_cast<size_t>(vL)] + magSpec[static_cast<size_t>(vR)]);

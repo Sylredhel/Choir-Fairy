@@ -66,17 +66,19 @@ ChoirFairyAudioProcessorEditor::ChoirFairyAudioProcessorEditor(ChoirFairyAudioPr
     setupKnob(detuneKnob,  " ct", 0xffb88228, false,
               "DETUNE: Symmetrical cents spread across choir voices (0-35 ct) for natural pitch richness.");
     setupKnob(timingKnob,  " ms", 0xffb88228, false,
-              "TIMING: Asymmetric left/right micro-delay spread between voices (2-35 ms).");
+              "TIMING: Independent per-voice micro-delay spread before stereo panning (2-35 ms).");
     setupKnob(driftKnob,   " %",  0xffb88228, false,
-              "HUMAN DRIFT: Organic slow pitch & amplitude modulation across voices (0-100%).");
+              "HUMAN DRIFT: Organic slow pitch & air chorus wander across voices (0-100%).");
 
-    setupKnob(airBlendKnob, " %",  0xff466987, false,
+    setupKnob(airBlendKnob,   " %",  0xff466987, false,
               "AIR BLEND: Blends linear-phase high-band breath & air above HN through stereo chorus micro-delays.");
-    setupKnob(tiltKnob,     " dB", 0xff466987, true,
+    setupKnob(tiltKnob,       " dB", 0xff466987, true,
               "TONE TILT: Spectral slope across reconstructed choir harmonics (-6 dB warm velvet to +6 dB bright).");
-    setupKnob(widthKnob,    " %",  0xff2f8578, false,
+    setupKnob(formantVarKnob, " %",  0xffc6523c, false,
+              "FORMANT VAR: 0% = exact voice clone doubler | 1-100% = distinct multi-singer vocal tract timbres.");
+    setupKnob(widthKnob,      " %",  0xff2f8578, false,
               "WIDTH: Mid/Side stereo spread of the choir ensemble (0% mono up to 150% extra wide).");
-    setupKnob(mixKnob,      " %",  0xff2f8578, false,
+    setupKnob(mixKnob,        " %",  0xff2f8578, false,
               "DOUBLER MIX: Dry/Wet balance between centered original signal and stereo choir voices (0-100%).");
 
     // Card 3: Audition & Output
@@ -86,41 +88,42 @@ ChoirFairyAudioProcessorEditor::ChoirFairyAudioProcessorEditor(ChoirFairyAudioPr
               "OUTPUT GAIN: Clean makeup trim (-12 to +12 dB).");
     addAndMakeVisible(bypassBtn);
 
-    registerTip(presetBox,     "FACTORY PRESETS: 12 studio vocal & synth stereo choir presets.");
+    registerTip(presetBox,     "FACTORY PRESETS: 12 studio vocal, string & synth stereo choir presets.");
     registerTip(prevPresetBtn, "Previous factory preset.");
     registerTip(nextPresetBtn, "Next factory preset.");
     registerTip(savePresetBtn, "Save current settings as a .xml user preset.");
     registerTip(loadPresetBtn, "Load a saved .xml user preset from disk.");
     registerTip(slopeBox,      "SLOPE: Pitch-tracking low-cut steepness from OFF up to 96 dB/oct and BRICKWALL.");
     registerTip(phaseModeBox,  "PHASE: LINEAR PHASE (zero phase shift via WOLA) vs MIN PHASE (zero pre-ringing).");
-    registerTip(voiceModeBox,  "ENSEMBLE: 2-VOICE for tight studio doubles | 4-VOICE for lush choir bloom.");
+    registerTip(voiceModeBox,  "ENSEMBLE: 2-VOICE for tight studio doubles | 4-VOICE for independent 4-tap choir bloom.");
     registerTip(auditionBox,   "AUDITION: Monitor full mix, stereo doubles only, SMS sines (H1-HN), or high Air (>HN).");
     registerTip(bypassBtn,     "BYPASS: Exact latency-compensated A/B bypass.");
     registerTip(spectrumView,  "SPECTRUM: Live Input (graphite) vs Choir Output (gold), H1-H20 pillars, Air > XOVER & Low-Cut.");
     registerTip(mascotView,    "Choir Fairy (Sylredhel): Sings with 2 or 4 golden harmonic echo voices.");
 
     auto& a = processorRef.apvts;
-    attSlope     = std::make_unique<CAtt>(a, "lowCutSlope",   slopeBox);
-    attPhaseMode = std::make_unique<CAtt>(a, "lowCutPhase",   phaseModeBox);
-    attOffset    = std::make_unique<SAtt>(a, "lowCutOffset",  offsetKnob);
-    attFloor     = std::make_unique<SAtt>(a, "lowCutFloor",   floorKnob);
-    attMinF0     = std::make_unique<SAtt>(a, "minF0",         minF0Knob);
-    attMaxF0     = std::make_unique<SAtt>(a, "maxF0",         maxF0Knob);
+    attSlope      = std::make_unique<CAtt>(a, "lowCutSlope",   slopeBox);
+    attPhaseMode  = std::make_unique<CAtt>(a, "lowCutPhase",   phaseModeBox);
+    attOffset     = std::make_unique<SAtt>(a, "lowCutOffset",  offsetKnob);
+    attFloor      = std::make_unique<SAtt>(a, "lowCutFloor",   floorKnob);
+    attMinF0      = std::make_unique<SAtt>(a, "minF0",         minF0Knob);
+    attMaxF0      = std::make_unique<SAtt>(a, "maxF0",         maxF0Knob);
 
-    attVoiceMode = std::make_unique<CAtt>(a, "voiceMode",     voiceModeBox);
-    attNumHarm   = std::make_unique<SAtt>(a, "numHarmonics",  numHarmKnob);
-    attDetune    = std::make_unique<SAtt>(a, "detuneCents",   detuneKnob);
-    attTiming    = std::make_unique<SAtt>(a, "timingMs",      timingKnob);
-    attDrift     = std::make_unique<SAtt>(a, "driftPct",      driftKnob);
+    attVoiceMode  = std::make_unique<CAtt>(a, "voiceMode",     voiceModeBox);
+    attNumHarm    = std::make_unique<SAtt>(a, "numHarmonics",  numHarmKnob);
+    attDetune     = std::make_unique<SAtt>(a, "detuneCents",   detuneKnob);
+    attTiming     = std::make_unique<SAtt>(a, "timingMs",      timingKnob);
+    attDrift      = std::make_unique<SAtt>(a, "driftPct",      driftKnob);
 
-    attAirBlend  = std::make_unique<SAtt>(a, "airBlendPct",   airBlendKnob);
-    attTilt      = std::make_unique<SAtt>(a, "tiltDb",        tiltKnob);
-    attWidth     = std::make_unique<SAtt>(a, "widthPct",      widthKnob);
-    attMix       = std::make_unique<SAtt>(a, "doublerMixPct", mixKnob);
+    attAirBlend   = std::make_unique<SAtt>(a, "airBlendPct",   airBlendKnob);
+    attTilt       = std::make_unique<SAtt>(a, "tiltDb",        tiltKnob);
+    attFormantVar = std::make_unique<SAtt>(a, "formantVarPct", formantVarKnob);
+    attWidth      = std::make_unique<SAtt>(a, "widthPct",      widthKnob);
+    attMix        = std::make_unique<SAtt>(a, "doublerMixPct", mixKnob);
 
-    attAudition  = std::make_unique<CAtt>(a, "audition",      auditionBox);
-    attOutGain   = std::make_unique<SAtt>(a, "outGain",       outGainKnob);
-    attBypass    = std::make_unique<BAtt>(a, "bypass",        bypassBtn);
+    attAudition   = std::make_unique<CAtt>(a, "audition",      auditionBox);
+    attOutGain    = std::make_unique<SAtt>(a, "outGain",       outGainKnob);
+    attBypass     = std::make_unique<BAtt>(a, "bypass",        bypassBtn);
 
     addMouseListener(this, true);
     startTimerHz(30);
@@ -172,7 +175,7 @@ void ChoirFairyAudioProcessorEditor::mouseEnter(const juce::MouseEvent& e)
 
 void ChoirFairyAudioProcessorEditor::mouseExit(const juce::MouseEvent&)
 {
-    hoverTipText = "Hover over any control for a quick guide  |  Tip: Try AUDITION -> WET ONLY to sculpt Detune, Timing & Air!";
+    hoverTipText = "Hover over any control for a quick guide  |  Tip: Keep FORMANT at 0% for tight doubling, or raise it for a multi-singer choir!";
     repaint(0, getHeight() - 32, getWidth(), 32);
 }
 
@@ -314,7 +317,7 @@ void ChoirFairyAudioProcessorEditor::paint(juce::Graphics& g)
 
     g.setColour(kWarmGold);
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    g.drawText("v2.0", 204, 26, 36, 16, juce::Justification::centredLeft);
+    g.drawText("v2.1", 204, 26, 36, 16, juce::Justification::centredLeft);
 
     // Right Header Spec Pill
     const juce::Rectangle<float> pill(812.0f, 14.0f, 196.0f, 24.0f);
@@ -373,10 +376,11 @@ void ChoirFairyAudioProcessorEditor::paint(juce::Graphics& g)
     lbl("TIMING",      550, 330, 104, kWarmGold.darker(0.12f));
     lbl("HUMAN DRIFT", 664, 330, 104, kWarmGold.darker(0.12f));
 
-    lbl("AIR BLEND",   322, 462, 104, kSlateBlue);
-    lbl("TONE TILT",   436, 462, 104, kSlateBlue);
-    lbl("WIDTH",       550, 462, 104, kSageTeal);
-    lbl("DOUBLER MIX", 664, 462, 104, kSageTeal);
+    lbl("AIR BLEND",   321, 462,  86, kSlateBlue);
+    lbl("TONE TILT",   413, 462,  86, kSlateBlue);
+    lbl("FORMANT",     505, 462,  86, kTerracotta);
+    lbl("WIDTH",       597, 462,  86, kSageTeal);
+    lbl("MIX",         689, 462,  86, kSageTeal);
 
     // Card 3 Labels
     lbl("AUDITION MODE", 814, 318, 180, kSlateBlue);
@@ -384,7 +388,7 @@ void ChoirFairyAudioProcessorEditor::paint(juce::Graphics& g)
 
     g.setColour(kGraphiteMid);
     g.setFont(juce::Font(juce::FontOptions(8.3f, juce::Font::italic)));
-    g.drawFittedText("5-frame lookahead f0 guard\nMcAulay-Quatieri Birth/Death\nZero pitch-jump warble.",
+    g.drawFittedText("1-hop lookahead WOLA guard\n4-tap per-voice micro-delays\nFormant choir morphing.",
                      812, 492, 184, 38, juce::Justification::centred, 3);
 
     // 4. Bottom 1-Line Hover Guide Bar
@@ -428,15 +432,16 @@ void ChoirFairyAudioProcessorEditor::resized()
     // Card 2: 20-Harmonic SMS Stereo Choir Engine
     voiceModeBox.setBounds(630, 290, 146, 24);
 
-    numHarmKnob.setBounds(326,  346, 96, 98);
-    detuneKnob.setBounds(440,   346, 96, 98);
-    timingKnob.setBounds(554,   346, 96, 98);
-    driftKnob.setBounds(668,    346, 96, 98);
+    numHarmKnob.setBounds(326,    346, 96,  98);
+    detuneKnob.setBounds(440,     346, 96,  98);
+    timingKnob.setBounds(554,     346, 96,  98);
+    driftKnob.setBounds(668,      346, 96,  98);
 
-    airBlendKnob.setBounds(326, 478, 96, 104);
-    tiltKnob.setBounds(440,     478, 96, 104);
-    widthKnob.setBounds(554,    478, 96, 104);
-    mixKnob.setBounds(668,      478, 96, 104);
+    airBlendKnob.setBounds(321,   478, 86, 102);
+    tiltKnob.setBounds(413,       478, 86, 102);
+    formantVarKnob.setBounds(505, 478, 86, 102);
+    widthKnob.setBounds(597,      478, 86, 102);
+    mixKnob.setBounds(689,        478, 86, 102);
 
     // Card 3: Monitor & Output
     auditionBox.setBounds(814, 334, 180, 28);

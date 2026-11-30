@@ -104,7 +104,7 @@ private:
 
     // Smoothed continuous parameters
     juce::SmoothedValue<double> smOffsetSt, smFloorHz;
-    juce::SmoothedValue<double> smDetune, smTiming, smDrift, smAirBlend, smTilt, smWidth, smMix, smOutGain;
+    juce::SmoothedValue<double> smDetune, smTiming, smDrift, smAirBlend, smTilt, smFormantVar, smWidth, smMix, smOutGain;
 
     // Cached raw parameter pointers
     std::atomic<float>* pMinF0       = nullptr;
@@ -121,6 +121,7 @@ private:
     std::atomic<float>* pDrift       = nullptr;
     std::atomic<float>* pAirBlend    = nullptr;
     std::atomic<float>* pTilt        = nullptr;
+    std::atomic<float>* pFormantVar  = nullptr;
     std::atomic<float>* pWidth       = nullptr;
     std::atomic<float>* pMix         = nullptr;
 
@@ -130,7 +131,7 @@ private:
 
     // Lock-free telemetry atomics
     std::atomic<double> currentFsAtomic  { 48000.0 };
-    std::atomic<int>    latencyAtomic    { 4096 };
+    std::atomic<int>    latencyAtomic    { 4608 };
     std::atomic<float>  trackedF0Atomic  { 180.0f };
     std::atomic<float>  confidenceAtomic { 0.0f };
     std::atomic<float>  lowCutHzAtomic   { 60.0f };

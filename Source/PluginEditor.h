@@ -46,7 +46,7 @@ private:
     // Card 2: 20-Harmonic SMS Stereo Choir Engine
     juce::ComboBox voiceModeBox;
     juce::Slider   numHarmKnob, detuneKnob, timingKnob, driftKnob;
-    juce::Slider   airBlendKnob, tiltKnob, widthKnob, mixKnob;
+    juce::Slider   airBlendKnob, tiltKnob, formantVarKnob, widthKnob, mixKnob;
 
     // Card 3: Audition & Output
     juce::ComboBox     auditionBox;
@@ -65,7 +65,7 @@ private:
     std::unique_ptr<SAtt> attOffset, attFloor, attMinF0, attMaxF0;
     std::unique_ptr<CAtt> attVoiceMode;
     std::unique_ptr<SAtt> attNumHarm, attDetune, attTiming, attDrift;
-    std::unique_ptr<SAtt> attAirBlend, attTilt, attWidth, attMix;
+    std::unique_ptr<SAtt> attAirBlend, attTilt, attFormantVar, attWidth, attMix;
     std::unique_ptr<CAtt> attAudition;
     std::unique_ptr<SAtt> attOutGain;
     std::unique_ptr<BAtt> attBypass;

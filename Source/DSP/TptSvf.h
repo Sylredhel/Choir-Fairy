@@ -39,15 +39,21 @@ public:
         ic2eq = 0.0;
     }
 
-    inline void setParams(double cutoffHz, double q) noexcept
+    inline void setParamsFromG(double gIn, double q) noexcept
     {
-        const double fc = std::clamp(cutoffHz, 12.0, 0.44 * fs);
         const double qSafe = std::max(q, 0.25);
-        g  = std::tan(3.14159265358979323846 * fc * invFs);
+        g  = gIn;
         k  = 1.0 / qSafe;
         a1 = 1.0 / (1.0 + g * (g + k));
         a2 = g * a1;
         a3 = g * a2;
+    }
+
+    inline void setParams(double cutoffHz, double q) noexcept
+    {
+        const double fc = std::clamp(cutoffHz, 12.0, 0.44 * fs);
+        const double gIn = std::tan(3.14159265358979323846 * fc * invFs);
+        setParamsFromG(gIn, q);
     }
 
     inline double processHighPass(double x) noexcept
@@ -75,6 +81,7 @@ public:
     void prepare(double sampleRate)
     {
         fs = std::max(sampleRate, 8000.0);
+        invFs = 1.0 / fs;
         for (int ch = 0; ch < 2; ++ch)
             for (int st = 0; st < kMaxStages; ++st)
                 stages[ch][st].prepare(fs);
@@ -107,14 +114,18 @@ public:
             { 0.50241929, 0.52249861, 0.56694403, 0.64682178, 0.78815462, 1.06067769, 1.72244710, 5.10114862 }
         };
 
+        // Compute warping tan() ONCE per sample and share across all cascade stages & both channels
+        const double fc = std::clamp(cutoffHz, 12.0, 0.44 * fs);
+        const double gShared = std::tan(3.14159265358979323846 * fc * invFs);
+
         const int numStages = stageCounts[row];
         double l = left;
         double r = right;
         for (int st = 0; st < numStages; ++st)
         {
             const double q = qTable[row][st];
-            stages[0][st].setParams(cutoffHz, q);
-            stages[1][st].setParams(cutoffHz, q);
+            stages[0][st].setParamsFromG(gShared, q);
+            stages[1][st].setParamsFromG(gShared, q);
             l = stages[0][st].processHighPass(l);
             r = stages[1][st].processHighPass(r);
         }
@@ -124,6 +135,7 @@ public:
 
 private:
     double fs = 48000.0;
+    double invFs = 1.0 / 48000.0;
     TptSvf stages[2][kMaxStages];
 };
 
