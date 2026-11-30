@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
+
+if(APPLE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment version")
+endif()
+
 project(ChoirFairy VERSION 2.0.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -15,8 +20,15 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(JUCE)
 
+if(APPLE)
+    set(PLUGIN_FORMATS VST3 AU)
+else()
+    set(PLUGIN_FORMATS VST3)
+endif()
+
 juce_add_plugin(ChoirFairy
     COMPANY_NAME                "ASIMORPH's Fellas"
+    BUNDLE_ID                   "com.sylredhel.choirfairy"
     PLUGIN_MANUFACTURER_CODE    AsFl
     PLUGIN_CODE                 ChFy
     IS_SYNTH                    FALSE
@@ -25,7 +37,7 @@ juce_add_plugin(ChoirFairy
     IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     COPY_PLUGIN_AFTER_BUILD     FALSE
-    FORMATS                     VST3
+    FORMATS                     ${PLUGIN_FORMATS}
     PRODUCT_NAME                "Choir Fairy"
 )
 
