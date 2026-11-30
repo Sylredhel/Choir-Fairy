@@ -27,9 +27,9 @@ else()
 endif()
 
 juce_add_plugin(ChoirFairy
-    COMPANY_NAME                "ASIMORPH's Fellas"
+    COMPANY_NAME                "Sylredhel"
     BUNDLE_ID                   "com.sylredhel.choirfairy"
-    PLUGIN_MANUFACTURER_CODE    AsFl
+    PLUGIN_MANUFACTURER_CODE    Sylr
     PLUGIN_CODE                 ChFy
     IS_SYNTH                    FALSE
     NEEDS_MIDI_INPUT            FALSE

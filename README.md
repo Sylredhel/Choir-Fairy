@@ -9,7 +9,7 @@ Audio plugin by **Sylredhel** (Windows `VST3` / macOS Universal `VST3`, `AU`).
    ```text
    C:\Program Files\Common Files\VST3\
    ```
-2. DAW를 재실행하거나 플러그인을 다시 스캔합니다. (`ASIMORPH's Fellas -> Choir Fairy`)
+2. DAW를 재실행하거나 플러그인을 다시 스캔합니다. (`Sylredhel -> Choir Fairy`)
 
 ### macOS (`VST3` / `AU` — Apple Silicon & Intel)
 1. 압축을 푼 뒤 사용하는 포맷에 맞춰 아래 경로에 복사합니다. (`Cmd + Shift + G`)

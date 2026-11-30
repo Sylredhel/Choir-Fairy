@@ -12,7 +12,7 @@ Installation Guide (Windows / macOS)
    C:\Program Files\Common Files\VST3\
 
 3. DAW를 재실행하거나 플러그인을 다시 스캔합니다.
-   (제조사: ASIMORPH's Fellas -> Choir Fairy)
+   (제조사: Sylredhel -> Choir Fairy)
 
 
 [macOS 설치 방법 (Apple Silicon & Intel 공용)]
@@ -56,7 +56,7 @@ Installation Guide (Windows / macOS)
 1. Extract this archive.
 2. Copy the "Choir Fairy.vst3" folder into:
    C:\Program Files\Common Files\VST3\
-3. Rescan plugins in your DAW (Manufacturer: ASIMORPH's Fellas).
+3. Rescan plugins in your DAW (Manufacturer: Sylredhel).
 
 
 [macOS Installation (EN - Universal arm64 / x86_64)]
