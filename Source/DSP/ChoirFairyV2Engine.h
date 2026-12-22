@@ -3,6 +3,7 @@
 #include "TptSvf.h"
 #include "SpectralFrameAnalyzer.h"
 #include "SmsChoirSynth.h"
+#include "SmsHarmonySynth.h"
 #include <vector>
 #include <array>
 #include <cmath>
@@ -13,9 +14,9 @@ namespace choirfairy2
 
 enum class AuditionMode : int
 {
-    Normal    = 0, // Dry Low-Cut Center + Stereo Choir Doubles + Air
-    WetOnly   = 1, // Stereo Choir Doubles + Timing-Offset Air ONLY
-    SinesOnly = 2, // 20-Harmonic SMS Sine Choir ONLY
+    Normal    = 0, // Dry Low-Cut Center + Stereo Choir Doubles + Harmony + Air
+    WetOnly   = 1, // Stereo Choir Doubles + Harmony + Timing-Offset Air ONLY
+    SinesOnly = 2, // 20-Harmonic SMS Sine Choir & Harmony ONLY
     AirOnly   = 3  // Linear-Phase Timing-Offset Original Air ONLY
 };
 
@@ -43,6 +44,17 @@ struct EngineParams
     double stereoWidth    = 1.15;  // 0 .. 1.5 M/S width on wet doubles
     double doublerMix     = 0.45;  // 0 .. 1 wet blend
 
+    // Timbre-Preserving Harmonic Reconstruction Harmonizer (v2.2)
+    int          harmKeyRootPc    = 0;
+    HarmScale    harmScale        = HarmScale::Major;
+    HarmInterval harmIntervals[3] = { HarmInterval::Up3, HarmInterval::Up5, HarmInterval::Off };
+    double       harmMix          = 0.0;   // 0 .. 1 harmony chord stack level
+    double       harmTimbreLock   = 1.0;   // 0 .. 1 spectral-envelope + harmonic-relationship fidelity
+    double       harmSpread       = 0.70;  // 0 .. 1 stereo spread & choral individuality
+    double       harmTiltDb       = -1.5;  // -6 .. +6 dB harmony tonal tilt
+    double       harmAirBlend     = 0.35;  // 0 .. 1 voiced-gated stereo breath halo
+    bool         harmSolo         = false; // Audition pure reconstructed harmony choir
+
     // Utility
     AuditionMode audition = AuditionMode::Normal;
     double outputGainLin  = 1.0;
@@ -50,12 +62,13 @@ struct EngineParams
 };
 
 /**
- * Choir Fairy v2.1.1 (HQ 1-Hop Lookahead Edition) Core Stereo Engine.
+ * Choir Fairy v2.2.0 (HQ 1-Hop Lookahead + Harmonic Reconstruction Edition) Core Stereo Engine.
  *
  * Total engine latency = EXACTLY N + H samples
  *   (4608 @ 44.1/48 kHz = 96.0 ms; 9216 @ 88.2/96 kHz = 96.0 ms; 18432 @ 176.4/192 kHz = 96.0 ms).
  * 1-hop WOLA lookahead runs non-causal pitch & amplitude glitch cleaning BEFORE WOLA masking,
- * keeping Linear-Phase Low-Cut, Air Crossover, and 4-voice SMS Choir in exact zero-lag alignment.
+ * keeping Linear-Phase Low-Cut, Air Crossover, 4-voice SMS Choir, and 3-slot Harmonic-Reconstruction
+ * Harmonizer in exact zero-lag alignment.
  */
 class ChoirFairyV2Engine
 {
@@ -75,6 +88,7 @@ public:
         fft.prepare(N);
         analyzer.prepare(fs, N);
         smsSynth.prepare(fs, H);
+        harmSynth.prepare(fs, H);
         minPhaseLowCut.prepare(fs);
 
         sqrtHann.resize(static_cast<size_t>(N));
@@ -133,6 +147,7 @@ public:
             f = SpectralFrame {};
 
         smsSynth.reset();
+        harmSynth.reset();
         minPhaseLowCut.reset();
 
         smoothLinearLcHz    = 60.0;
@@ -146,6 +161,7 @@ public:
         wasFullBypass   = false;
         bypassMix       = 0.0;
         minPhaseMix     = 0.0;
+        harmSoloMix     = 0.0;
         audNormW        = 1.0;
         audWetW         = 0.0;
         audSinesW       = 0.0;
@@ -158,6 +174,9 @@ public:
         liveLowCutHz   = 60.0;
         liveAirXoverHz = 3600.0;
         liveHarmAmps.fill(0.0);
+        liveHarmSlotFreq.fill(0.0);
+        liveHarmSlotSemis.fill(0.0);
+        liveHarmSlotActive.fill(false);
     }
 
     int getLatencySamples() const noexcept { return N + H; }
@@ -184,12 +203,16 @@ public:
         olaAirRing[0][static_cast<size_t>(outPos)] = 0.0;
         olaAirRing[1][static_cast<size_t>(outPos)] = 0.0;
 
-        // 2. Synthesize 1 sample of Lookahead SMS Choir BEFORE advancing hop (exact 0.000-sample lock!)
+        // 2. Synthesize 1 sample of Lookahead SMS Choir & Harmonic-Reconstruction Harmonizer BEFORE advancing hop!
         const auto sOut = smsSynth.processSample(
             wolaAirL, wolaAirR,
             p.numHarmonics, p.fourVoiceChoir,
             p.detuneCents, p.timingMs, p.driftAmount, p.tiltDb, p.airBlend, p.formantVar
         );
+
+        const auto hp = makeHarmParams(p);
+        const bool harmRun = (p.harmMix > 1e-4) || p.harmSolo || (harmSoloMix > 1e-4);
+        const auto hOut = harmSynth.processSample(wolaAirL, wolaAirR, hp, harmRun);
 
         // 3. Push current incoming sample into analysis & raw delay rings
         inRing[0][static_cast<size_t>(inPos)]        = left;
@@ -211,6 +234,7 @@ public:
         // Click-free mode crossfade weights
         const double tgtBypass   = p.bypass ? 1.0 : 0.0;
         const double tgtMinPhase = (p.lowCutPhase == FilterPhaseMode::MinPhase) ? 1.0 : 0.0;
+        const double tgtHarmSolo = p.harmSolo ? 1.0 : 0.0;
         const double tgtNorm     = (p.audition == AuditionMode::Normal) ? 1.0 : 0.0;
         const double tgtWet      = (p.audition == AuditionMode::WetOnly) ? 1.0 : 0.0;
         const double tgtSines    = (p.audition == AuditionMode::SinesOnly) ? 1.0 : 0.0;
@@ -220,6 +244,7 @@ public:
         {
             bypassMix     = tgtBypass;
             minPhaseMix   = tgtMinPhase;
+            harmSoloMix   = tgtHarmSolo;
             audNormW      = tgtNorm;
             audWetW       = tgtWet;
             audSinesW     = tgtSines;
@@ -230,6 +255,7 @@ public:
         {
             bypassMix   += modeFadeAlpha * (tgtBypass   - bypassMix);
             minPhaseMix += modeFadeAlpha * (tgtMinPhase - minPhaseMix);
+            harmSoloMix += modeFadeAlpha * (tgtHarmSolo - harmSoloMix);
             audNormW    += modeFadeAlpha * (tgtNorm     - audNormW);
             audWetW     += modeFadeAlpha * (tgtWet      - audWetW);
             audSinesW   += modeFadeAlpha * (tgtSines    - audSinesW);
@@ -279,7 +305,7 @@ public:
             minPhaseLowCut.reset();
         }
 
-        // Apply M/S Stereo Width identically to Sines and Air so SinesOnly + AirOnly == WetOnly!
+        // Apply M/S Stereo Width identically to Doubler Sines and Air so SinesOnly + AirOnly == WetOnly!
         const double width = std::clamp(p.stereoWidth, 0.0, 1.5);
         const double sMid  = 0.5 * (sOut.wetSinesL + sOut.wetSinesR);
         const double sSide = 0.5 * (sOut.wetSinesL - sOut.wetSinesR) * width;
@@ -291,18 +317,38 @@ public:
         const double airWL = aMid + aSide;
         const double airWR = aMid - aSide;
 
-        const double wetL = sinesWL + airWL;
-        const double wetR = sinesWR + airWR;
+        const double doublerWetL = sinesWL + airWL;
+        const double doublerWetR = sinesWR + airWR;
 
-        // 6. Click-free Audition Routing & Balanced Dry/Wet Mix
+        const double harmWetL = hOut.harmSinesL + hOut.harmAirL;
+        const double harmWetR = hOut.harmSinesR + hOut.harmAirR;
+
+        // 6. Click-free Audition Routing, Harmony Solo & Balanced Dry/Doubler/Harmony Mix
         const double mix     = std::clamp(p.doublerMix, 0.0, 1.0);
-        const double dryGain = 1.0 - 0.35 * mix;
+        const double hMix    = std::clamp(p.harmMix,    0.0, 1.0);
+        const double dryGain = std::max(0.28, 1.0 - 0.35 * mix - 0.18 * hMix);
         const double wetGain = 0.92 * mix;
-        const double normL   = dryGain * cleanDryL + wetGain * wetL;
-        const double normR   = dryGain * cleanDryR + wetGain * wetR;
+        const double hGain   = 1.08 * hMix;
 
-        const double outL = (audNormW * normL + audWetW * wetL + audSinesW * sinesWL + audAirW * airWL) * p.outputGainLin;
-        const double outR = (audNormW * normR + audWetW * wetR + audSinesW * sinesWR + audAirW * airWR) * p.outputGainLin;
+        const double normL = dryGain * cleanDryL + wetGain * doublerWetL + hGain * harmWetL;
+        const double normR = dryGain * cleanDryR + wetGain * doublerWetR + hGain * harmWetR;
+
+        const double audWetL   = doublerWetL + hGain * harmWetL;
+        const double audWetR   = doublerWetR + hGain * harmWetR;
+        const double audSinesL = sinesWL + hGain * hOut.harmSinesL;
+        const double audSinesR = sinesWR + hGain * hOut.harmSinesR;
+        const double audAirL   = airWL + hGain * hOut.harmAirL;
+        const double audAirR   = airWR + hGain * hOut.harmAirR;
+
+        const double mainOutL = audNormW * normL + audWetW * audWetL + audSinesW * audSinesL + audAirW * audAirL;
+        const double mainOutR = audNormW * normR + audWetW * audWetR + audSinesW * audSinesR + audAirW * audAirR;
+
+        // Harmony Solo audition path (respects SinesOnly / AirOnly sub-auditions too!)
+        const double soloL = (audSinesW * hOut.harmSinesL + audAirW * hOut.harmAirL + (audNormW + audWetW) * harmWetL) * 1.12;
+        const double soloR = (audSinesW * hOut.harmSinesR + audAirW * hOut.harmAirR + (audNormW + audWetW) * harmWetR) * 1.12;
+
+        const double outL = (mainOutL * (1.0 - harmSoloMix) + soloL * harmSoloMix) * p.outputGainLin;
+        const double outR = (mainOutR * (1.0 - harmSoloMix) + soloR * harmSoloMix) * p.outputGainLin;
 
         left  = outL * (1.0 - bypassMix) + delayedRawL * bypassMix;
         right = outR * (1.0 - bypassMix) + delayedRawR * bypassMix;
@@ -316,8 +362,40 @@ public:
     {
         return liveHarmAmps[static_cast<size_t>(std::clamp(k, 0, kMaxHarmonics - 1))];
     }
+    double getHarmSlotFreqHz(int s) const noexcept
+    {
+        return liveHarmSlotFreq[static_cast<size_t>(std::clamp(s, 0, SmsHarmonySynth::kNumSlots - 1))];
+    }
+    double getHarmSlotSemitones(int s) const noexcept
+    {
+        return liveHarmSlotSemis[static_cast<size_t>(std::clamp(s, 0, SmsHarmonySynth::kNumSlots - 1))];
+    }
+    bool isHarmSlotActive(int s) const noexcept
+    {
+        return liveHarmSlotActive[static_cast<size_t>(std::clamp(s, 0, SmsHarmonySynth::kNumSlots - 1))];
+    }
 
 private:
+    static SmsHarmonySynth::Params makeHarmParams(const EngineParams& p) noexcept
+    {
+        SmsHarmonySynth::Params hp;
+        hp.keyRootPc     = p.harmKeyRootPc;
+        hp.scale         = p.harmScale;
+        hp.intervals[0]  = p.harmIntervals[0];
+        hp.intervals[1]  = p.harmIntervals[1];
+        hp.intervals[2]  = p.harmIntervals[2];
+        hp.timbreLock01  = p.harmTimbreLock;
+        hp.spread01      = p.harmSpread;
+        hp.tiltDb        = p.harmTiltDb;
+        hp.airBlend01    = p.harmAirBlend;
+        hp.detuneCents   = p.detuneCents;
+        hp.timingMs      = p.timingMs;
+        hp.driftAmount01 = p.driftAmount;
+        hp.formantVar01  = p.formantVar;
+        hp.numHarmonics  = p.numHarmonics;
+        return hp;
+    }
+
     void processHop(const EngineParams& p) noexcept
     {
         // A. Pack Stereo sqrt-Hann WOLA input -> 1 complex FFT!
@@ -370,7 +448,7 @@ private:
             return frameQueue[static_cast<size_t>((frameWriteIdx + offsetFromLatest) & (kQueueSize - 1))];
         };
 
-        // D. 1-Hop Lookahead Non-Causal Pitch + Amplitude Glitch Cleaning on q[-1] BEFORE WOLA Masking!
+        // D. 1-Hop Lookahead Non-Causal Pitch + Amplitude + Envelope Glitch Cleaning on q[-1] BEFORE WOLA!
         SpectralFrame& wolaFrame = getQ(-1);
         cleanFramePitchNonCausal(getQ(-2), wolaFrame, getQ(0));
 
@@ -413,11 +491,12 @@ private:
             prevSpecIm[ch].swap(specIm[ch]);
         }
 
-        // G. Exact Zero-Lag SMS Hop Dispatch aligned to (N + H) playback time: q[-5] -> q[-4]
+        // G. Exact Zero-Lag SMS Doubler + Harmonizer Hop Dispatch aligned to (N + H) playback time: q[-5] -> q[-4]
         const SpectralFrame& playStart = getQ(-5);
         const SpectralFrame& playEnd   = getQ(-4);
 
         smsSynth.beginHop(playStart, playEnd);
+        harmSynth.beginHop(playStart, playEnd, makeHarmParams(p));
 
         // Prepare sample-accurate log-interpolated Min-Phase Low-Cut target across this hop
         const double startLog = std::log(std::max(playStart.lowCutHz, 15.0));
@@ -431,6 +510,13 @@ private:
         liveLowCutHz   = playStart.lowCutHz;
         liveAirXoverHz = playStart.airXoverHz;
         liveHarmAmps   = playStart.partialAmp;
+        for (int s = 0; s < SmsHarmonySynth::kNumSlots; ++s)
+        {
+            const size_t su = static_cast<size_t>(s);
+            liveHarmSlotFreq[su]   = harmSynth.getLiveSlotFreqHz(s);
+            liveHarmSlotSemis[su]  = harmSynth.getLiveSlotSemitones(s);
+            liveHarmSlotActive[su] = harmSynth.isLiveSlotActive(s);
+        }
     }
 
     void unpackPackedStereoSpectrum(const double* zRe, const double* zIm,
@@ -457,8 +543,8 @@ private:
     }
 
     /**
-     * Centered 3-frame non-causal pitch & amplitude glitch filter:
-     * Wipes out isolated single-hop pitch AND harmonic amplitude glitches BEFORE WOLA & SMS!
+     * Centered 3-frame non-causal pitch, amplitude & spectral-envelope glitch filter:
+     * Wipes out isolated single-hop glitches BEFORE WOLA, Doubler & Harmonizer!
      */
     static void cleanFramePitchNonCausal(const SpectralFrame& prev,
                                          SpectralFrame& curr,
@@ -478,11 +564,18 @@ private:
             {
                 const double fixedF0 = 0.5 * (prev.cleanF0 + next.rawF0);
                 curr.cleanF0 = fixedF0;
+                curr.voicedHarmRms = 0.5 * (prev.voicedHarmRms + next.voicedHarmRms);
                 for (int k = 0; k < kMaxHarmonics; ++k)
                 {
                     const size_t ku = static_cast<size_t>(k);
-                    curr.partialFreq[ku] = fixedF0 * static_cast<double>(k + 1);
-                    curr.partialAmp[ku]  = 0.5 * (prev.partialAmp[ku] + next.partialAmp[ku]);
+                    curr.partialFreq[ku]  = fixedF0 * static_cast<double>(k + 1);
+                    curr.partialAmp[ku]   = 0.5 * (prev.partialAmp[ku] + next.partialAmp[ku]);
+                    curr.harmRelRatio[ku] = 0.5 * (prev.harmRelRatio[ku] + next.harmRelRatio[ku]);
+                }
+                for (int i = 0; i < kEnvBins; ++i)
+                {
+                    const size_t iu = static_cast<size_t>(i);
+                    curr.envLog[iu] = 0.5 * (prev.envLog[iu] + next.envLog[iu]);
                 }
                 return;
             }
@@ -580,6 +673,7 @@ private:
     FftRadix2 fft;
     SpectralFrameAnalyzer analyzer;
     SmsChoirSynth smsSynth;
+    SmsHarmonySynth harmSynth;
     MinPhaseLowCut minPhaseLowCut;
 
     std::vector<double> sqrtHann;
@@ -616,6 +710,7 @@ private:
     bool   wasFullBypass   = false;
     double bypassMix       = 0.0;
     double minPhaseMix     = 0.0;
+    double harmSoloMix     = 0.0;
     double audNormW        = 1.0;
     double audWetW         = 0.0;
     double audSinesW       = 0.0;
@@ -628,6 +723,9 @@ private:
     double liveLowCutHz   = 60.0;
     double liveAirXoverHz = 3600.0;
     std::array<double, kMaxHarmonics> liveHarmAmps {};
+    std::array<double, SmsHarmonySynth::kNumSlots> liveHarmSlotFreq {};
+    std::array<double, SmsHarmonySynth::kNumSlots> liveHarmSlotSemis {};
+    std::array<bool,   SmsHarmonySynth::kNumSlots> liveHarmSlotActive {};
 };
 
 } // namespace choirfairy2

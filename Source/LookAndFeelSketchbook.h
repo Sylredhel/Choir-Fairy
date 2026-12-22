@@ -185,8 +185,9 @@ public:
         auto b = btn.getLocalBounds().toFloat().reduced(1.5f);
         const bool isOn = btn.getToggleState();
         const bool isBypass = btn.getButtonText().containsIgnoreCase("BYPASS");
+        const bool isSolo   = btn.getButtonText().containsIgnoreCase("SOLO");
 
-        const juce::Colour accent = isBypass ? kTerracotta : kWarmGold;
+        const juce::Colour accent = isBypass ? kTerracotta : (isSolo ? kPlum : kWarmGold);
         const juce::Colour fillCol = isOn
             ? accent.withAlpha(0.24f)
             : (isHighlighted ? juce::Colour(0xfffffbf2) : kCardFill);
@@ -214,20 +215,25 @@ public:
 class ChoirFairyMascot : public juce::Component
 {
 public:
-    void updateActivity(float confidenceIn, int voiceModeIn, float widthPctIn, float mixPctIn, float driftPctIn, bool bypassIn = false)
+    void updateActivity(float confidenceIn, int voiceModeIn, float widthPctIn, float mixPctIn, float driftPctIn,
+                        bool bypassIn = false, float harmMixPctIn = 0.0f, bool harmSoloIn = false)
     {
         isBypassed = bypassIn;
         const float mix01   = juce::jlimit(0.0f, 1.0f, mixPctIn * 0.01f);
+        const float hMix01  = harmSoloIn ? 1.0f : juce::jlimit(0.0f, 1.0f, harmMixPctIn * 0.01f);
         const float width01 = juce::jlimit(0.0f, 1.5f, widthPctIn * 0.01f);
         const float effConf = bypassIn ? 0.0f : confidenceIn;
-        const float target  = juce::jlimit(0.0f, 1.0f, effConf * (0.35f + 0.65f * mix01));
+        const float totalWet = juce::jlimit(0.0f, 1.0f, std::max(mix01, hMix01));
+        const float target  = juce::jlimit(0.0f, 1.0f, effConf * (0.35f + 0.65f * totalWet));
 
         activity   = activity * 0.80f + target * 0.20f;
         confSmooth = confSmooth * 0.82f + effConf * 0.18f;
         widthSm    = widthSm * 0.84f + width01 * 0.16f;
-        mixSm      = mixSm * 0.84f + mix01 * 0.16f;
+        mixSm      = mixSm * 0.84f + totalWet * 0.16f;
+        harmSm     = harmSm * 0.84f + hMix01 * 0.16f;
         driftSm    = driftSm * 0.85f + juce::jlimit(0.0f, 1.0f, driftPctIn * 0.01f) * 0.15f;
         fourVoices = (voiceModeIn > 0);
+        harmActive = (hMix01 > 0.02f);
 
         singPhase += 0.065f + 0.09f * activity + 0.04f * driftSm;
         if (singPhase > 628.3185f) singPhase -= 628.3185f;
@@ -357,11 +363,16 @@ public:
         const float rx = 17.5f;
         const float ry = 15.2f;
 
-        // Subtle golden halo arc above head when singing!
+        // Subtle golden (+ plum harmony) halo arc above head when singing!
         if (activity > 0.10f)
         {
             g.setColour(kWarmGold.withAlpha(0.75f * activity));
             g.drawEllipse(hx - 13.0f, hy - ry - 9.0f, 26.0f, 6.0f, 1.3f);
+            if (harmSm > 0.05f)
+            {
+                g.setColour(kPlum.withAlpha(0.72f * activity * harmSm));
+                g.drawEllipse(hx - 18.0f, hy - ry - 12.5f, 36.0f, 8.0f, 1.2f);
+            }
         }
 
         g.setColour(juce::Colour(0xfffffcf5));
@@ -431,17 +442,18 @@ public:
         g.fillEllipse(cx - 14.5f, bkY + 1.0f, 4.0f, 4.0f);
         g.fillEllipse(cx + 10.5f, bkY + 1.0f, 4.0f, 4.0f);
 
-        // 3. Floating Golden Music Note Doodles rising upward when choir sings!
+        // 3. Floating Golden & Plum Harmony Music Note Doodles rising upward when choir sings!
         if (activity > 0.10f)
         {
             const float nA = std::min(0.92f, activity * 1.35f);
-            for (int i = 0; i < 4; ++i)
+            const int noteCnt = harmActive ? 6 : 4;
+            for (int i = 0; i < noteCnt; ++i)
             {
-                const float cycle = std::fmod(notePhase + static_cast<float>(i) * 0.27f, 1.0f);
+                const float cycle = std::fmod(notePhase + static_cast<float>(i) * (1.0f / static_cast<float>(noteCnt)), 1.0f);
                 const float side = (i % 2 == 0) ? -1.0f : 1.0f;
-                const float nx = cx + side * (16.0f + static_cast<float>(i / 2) * 18.0f + std::sin(cycle * 6.283f + static_cast<float>(i)) * 5.0f);
+                const float nx = cx + side * (16.0f + static_cast<float>(i / 2) * 15.0f + std::sin(cycle * 6.283f + static_cast<float>(i)) * 5.0f);
                 const float ny = (hy - 6.0f) - cycle * 38.0f;
-                const juce::Colour nc = (i % 2 == 0) ? kWarmGold : kSageTeal;
+                const juce::Colour nc = (harmActive && (i % 3 == 2)) ? kPlum : ((i % 2 == 0) ? kWarmGold : kSageTeal);
                 g.setColour(nc.withAlpha(nA * (1.0f - cycle)));
                 g.fillEllipse(nx - 2.3f, ny - 1.7f, 4.6f, 3.4f);
                 g.drawLine(nx + 2.0f, ny, nx + 2.0f, ny - 9.0f, 1.2f);
@@ -451,10 +463,10 @@ public:
 
         // Caption
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::italic)));
-        g.setColour(kGraphiteMid);
+        g.setColour(harmActive ? kPlum.darker(0.15f) : kGraphiteMid);
         const juce::String mood = isBypassed           ? "resting (bypassed)..."
-                                : (activity > 0.35f)   ? (fourVoices ? "4-voice choir bloom!" : "2-voice tight double!")
-                                : (confSmooth > 0.22f) ? "harmonizing f0..."
+                                : (activity > 0.35f)   ? (harmActive ? "harmonic chord bloom!" : (fourVoices ? "4-voice choir bloom!" : "2-voice tight double!"))
+                                : (confSmooth > 0.22f) ? (harmActive ? "building chord..." : "harmonizing f0...")
                                                        : "waiting for melody...";
         g.drawText(mood, static_cast<int>(b.getX() + 6), static_cast<int>(b.getBottom() - 19),
                    static_cast<int>(b.getWidth() - 12), 14, juce::Justification::centred);
@@ -465,10 +477,12 @@ private:
     float confSmooth = 0.0f;
     float widthSm    = 1.15f;
     float mixSm      = 0.45f;
+    float harmSm     = 0.0f;
     float driftSm    = 0.45f;
     float singPhase  = 0.0f;
     float notePhase  = 0.0f;
     bool  fourVoices = true;
+    bool  harmActive = false;
     bool  isBypassed = false;
 };
 
@@ -490,12 +504,14 @@ public:
         smoothOutDb.fill(-96.0f);
     }
 
-    void updateFrame(int lowCutSlopeIdx, int phaseModeIdx, int numHarmonics, float airBlendPct)
+    void updateFrame(int lowCutSlopeIdx, int phaseModeIdx, int numHarmonics, float airBlendPct,
+                     float harmMixPct = 0.0f, bool harmSoloIn = false)
     {
         slopeIndex  = lowCutSlopeIdx;
         phaseMode   = phaseModeIdx;
         activeHarms = numHarmonics;
         airBlend    = airBlendPct * 0.01f;
+        harmMix     = harmSoloIn ? 1.0f : (harmMixPct * 0.01f);
 
         trackedF0  = processorRef.getTrackedF0();
         confidence = processorRef.getConfidence();
@@ -506,6 +522,13 @@ public:
 
         for (int k = 0; k < ChoirFairyAudioProcessor::kMaxHarmonics; ++k)
             harmAmps[static_cast<size_t>(k)] = processorRef.getHarmonicAmp(k);
+
+        for (int s = 0; s < ChoirFairyAudioProcessor::kHarmSlots; ++s)
+        {
+            const size_t su = static_cast<size_t>(s);
+            harmSlotFreq[su]   = processorRef.getHarmSlotFreqHz(s);
+            harmSlotActive[su] = processorRef.isHarmSlotActive(s);
+        }
 
         computeSpectrum(processorRef.getInputScope(), smoothInDb);
         computeSpectrum(processorRef.getOutputScope(), smoothOutDb);
@@ -653,6 +676,32 @@ public:
                     lastLblRight = hx + 11.0f;
                 }
             }
+
+            // 4b. Reconstructed Harmony Voice Fundamentals & Upper Partials (Plum)
+            if (harmMix > 0.01f)
+            {
+                const float hAlpha = std::min(0.92f, (0.35f + 0.65f * harmMix) * confidence);
+                for (int s = 0; s < ChoirFairyAudioProcessor::kHarmSlots; ++s)
+                {
+                    const size_t su = static_cast<size_t>(s);
+                    if (!harmSlotActive[su] || harmSlotFreq[su] < fMin || harmSlotFreq[su] > fMax)
+                        continue;
+
+                    const float fBase = harmSlotFreq[su];
+                    const float fx = freqToX(fBase);
+                    g.setColour(kPlum.withAlpha(hAlpha * 0.80f));
+                    const float dashes[2] = { 3.0f, 2.5f };
+                    g.drawDashedLine(juce::Line<float>(fx, plot.getY() + 14.0f, fx, plot.getBottom()),
+                                     dashes, 2, 1.35f);
+                    g.fillEllipse(fx - 3.2f, plot.getY() + 12.0f, 6.4f, 6.4f);
+
+                    g.setFont(juce::Font(juce::FontOptions(8.2f, juce::Font::bold)));
+                    g.setColour(kPlum.darker(0.15f).withAlpha(hAlpha));
+                    g.drawText(freqToNoteName(fBase),
+                               static_cast<int>(fx - 14), static_cast<int>(plot.getY() + 20), 28, 11,
+                               juce::Justification::centred);
+                }
+            }
         }
 
         // 5. Dynamic Linear-Phase Air Crossover Boundary
@@ -742,9 +791,32 @@ public:
                    172, 18, juce::Justification::centredLeft);
 
         g.setColour(kWarmGold.darker(0.12f));
-        g.drawText("H1-H" + juce::String(activeHarms) + " | AIR >" + juce::String(xoverHz, 0) + "Hz",
-                   static_cast<int>(top.getX() + 362), static_cast<int>(top.getY()),
-                   165, 18, juce::Justification::centredLeft);
+        juce::String harmHud;
+        if (locked && harmMix > 0.01f)
+        {
+            for (int s = 0; s < ChoirFairyAudioProcessor::kHarmSlots; ++s)
+            {
+                const size_t su = static_cast<size_t>(s);
+                if (harmSlotActive[su] && harmSlotFreq[su] >= 20.0f)
+                {
+                    if (harmHud.isNotEmpty()) harmHud += "+";
+                    harmHud += freqToNoteName(harmSlotFreq[su]);
+                }
+            }
+        }
+        if (harmHud.isNotEmpty())
+        {
+            g.setColour(kPlum);
+            g.drawText("HARM: " + harmHud,
+                       static_cast<int>(top.getX() + 360), static_cast<int>(top.getY()),
+                       210, 18, juce::Justification::centredLeft);
+        }
+        else
+        {
+            g.drawText("H1-H" + juce::String(activeHarms) + " | AIR >" + juce::String(xoverHz, 0) + "Hz",
+                       static_cast<int>(top.getX() + 362), static_cast<int>(top.getY()),
+                       165, 18, juce::Justification::centredLeft);
+        }
 
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
         g.setColour(kSlateBlue);
@@ -813,5 +885,8 @@ private:
     int   phaseMode   = 0;
     int   activeHarms = 20;
     float airBlend    = 0.85f;
+    float harmMix     = 0.0f;
     std::array<float, ChoirFairyAudioProcessor::kMaxHarmonics> harmAmps {};
+    std::array<float, ChoirFairyAudioProcessor::kHarmSlots>    harmSlotFreq {};
+    std::array<bool,  ChoirFairyAudioProcessor::kHarmSlots>    harmSlotActive {};
 };

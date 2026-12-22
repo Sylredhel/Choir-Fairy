@@ -48,6 +48,7 @@ public:
     static constexpr int kFftOrder      = 12;   // 4096-pt display FFT
     static constexpr int kFftSize       = 1 << kFftOrder;
     static constexpr int kMaxHarmonics  = choirfairy2::kMaxHarmonics;
+    static constexpr int kHarmSlots     = choirfairy2::SmsHarmonySynth::kNumSlots;
 
     ChoirFairyAudioProcessor();
     ~ChoirFairyAudioProcessor() override;
@@ -83,15 +84,27 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
     // Lock-free telemetry for GUI
-    double getCurrentSampleRate() const noexcept  { return currentFsAtomic.load(std::memory_order_relaxed); }
+    double getCurrentSampleRate() const noexcept    { return currentFsAtomic.load(std::memory_order_relaxed); }
     int    getEngineLatencySamples() const noexcept { return latencyAtomic.load(std::memory_order_relaxed); }
-    float  getTrackedF0() const noexcept          { return trackedF0Atomic.load(std::memory_order_relaxed); }
-    float  getConfidence() const noexcept         { return confidenceAtomic.load(std::memory_order_relaxed); }
-    float  getLowCutCutoffHz() const noexcept     { return lowCutHzAtomic.load(std::memory_order_relaxed); }
-    float  getXoverHz() const noexcept            { return xoverHzAtomic.load(std::memory_order_relaxed); }
+    float  getTrackedF0() const noexcept            { return trackedF0Atomic.load(std::memory_order_relaxed); }
+    float  getConfidence() const noexcept           { return confidenceAtomic.load(std::memory_order_relaxed); }
+    float  getLowCutCutoffHz() const noexcept       { return lowCutHzAtomic.load(std::memory_order_relaxed); }
+    float  getXoverHz() const noexcept              { return xoverHzAtomic.load(std::memory_order_relaxed); }
     float  getHarmonicAmp(int k) const noexcept
     {
         return harmAmpAtomic[static_cast<size_t>(juce::jlimit(0, kMaxHarmonics - 1, k))].load(std::memory_order_relaxed);
+    }
+    float  getHarmSlotFreqHz(int s) const noexcept
+    {
+        return harmSlotFreqAtomic[static_cast<size_t>(juce::jlimit(0, kHarmSlots - 1, s))].load(std::memory_order_relaxed);
+    }
+    float  getHarmSlotSemitones(int s) const noexcept
+    {
+        return harmSlotSemisAtomic[static_cast<size_t>(juce::jlimit(0, kHarmSlots - 1, s))].load(std::memory_order_relaxed);
+    }
+    bool   isHarmSlotActive(int s) const noexcept
+    {
+        return harmSlotActiveAtomic[static_cast<size_t>(juce::jlimit(0, kHarmSlots - 1, s))].load(std::memory_order_relaxed);
     }
 
     const LockFreeAudioScope<kScopeCapacity>& getInputScope() const noexcept  { return inputScope; }
@@ -105,10 +118,11 @@ private:
     // Smoothed continuous parameters
     juce::SmoothedValue<double> smOffsetSt, smFloorHz;
     juce::SmoothedValue<double> smDetune, smTiming, smDrift, smAirBlend, smTilt, smFormantVar, smWidth, smMix;
+    juce::SmoothedValue<double> smHarmMix, smHarmTimbreLock, smHarmSpread, smHarmTilt, smHarmAir;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Multiplicative> smOutGainLin;
     std::atomic<bool> pendingSnap { false };
 
-    // Cached raw parameter pointers
+    // Cached raw parameter pointers (v2.1 existing)
     std::atomic<float>* pMinF0       = nullptr;
     std::atomic<float>* pMaxF0       = nullptr;
     std::atomic<float>* pSlope       = nullptr;
@@ -131,6 +145,19 @@ private:
     std::atomic<float>* pOutGain     = nullptr;
     std::atomic<float>* pBypass      = nullptr;
 
+    // Cached raw parameter pointers (v2.2 Harmony Reconstruction Module)
+    std::atomic<float>* pHarmKey        = nullptr;
+    std::atomic<float>* pHarmScale      = nullptr;
+    std::atomic<float>* pHarmVoice1     = nullptr;
+    std::atomic<float>* pHarmVoice2     = nullptr;
+    std::atomic<float>* pHarmVoice3     = nullptr;
+    std::atomic<float>* pHarmMix        = nullptr;
+    std::atomic<float>* pHarmTimbreLock = nullptr;
+    std::atomic<float>* pHarmSpread     = nullptr;
+    std::atomic<float>* pHarmTilt       = nullptr;
+    std::atomic<float>* pHarmAir        = nullptr;
+    std::atomic<float>* pHarmSolo       = nullptr;
+
     // Lock-free telemetry atomics
     std::atomic<double> currentFsAtomic  { 48000.0 };
     std::atomic<int>    latencyAtomic    { 4608 };
@@ -139,6 +166,9 @@ private:
     std::atomic<float>  lowCutHzAtomic   { 60.0f };
     std::atomic<float>  xoverHzAtomic    { 3600.0f };
     std::array<std::atomic<float>, kMaxHarmonics> harmAmpAtomic {};
+    std::array<std::atomic<float>, kHarmSlots>    harmSlotFreqAtomic {};
+    std::array<std::atomic<float>, kHarmSlots>    harmSlotSemisAtomic {};
+    std::array<std::atomic<bool>,  kHarmSlots>    harmSlotActiveAtomic {};
 
     LockFreeAudioScope<kScopeCapacity> inputScope;
     LockFreeAudioScope<kScopeCapacity> outputScope;

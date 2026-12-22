@@ -8,17 +8,49 @@
 namespace choirfairy2
 {
 
-static constexpr int kMaxHarmonics = 20;
+static constexpr int    kMaxHarmonics = 20;
+static constexpr int    kEnvHarmonics = 32;     // Extended partial scan for full F1/F2/F3 vocal-tract coverage
+static constexpr int    kEnvBins      = 64;     // Log-frequency True Spectral Envelope resolution
+static constexpr double kEnvMinHz     = 45.0;
+static constexpr double kEnvMaxHz     = 15000.0;
 
 struct SpectralFrame
 {
-    double rawF0        = 180.0;  // Raw estimated fundamental (Hz)
-    double cleanF0      = 180.0;  // Non-causal lookahead-cleaned fundamental (Hz)
-    double confidence   = 0.0;    // Voicing confidence [0..1]
-    double lowCutHz     = 60.0;   // Target tracking low-cut frequency (Hz)
-    double airXoverHz   = 3600.0; // Target high-band air crossover (Hz)
-    std::array<double, kMaxHarmonics> partialFreq {}; // Exact measured partial freq f_k (Hz)
-    std::array<double, kMaxHarmonics> partialAmp  {}; // Noise-floored partial amp A_k
+    double rawF0         = 180.0;  // Raw estimated fundamental (Hz)
+    double cleanF0       = 180.0;  // Non-causal lookahead-cleaned fundamental (Hz)
+    double confidence    = 0.0;    // Voicing confidence [0..1]
+    double lowCutHz      = 60.0;   // Target tracking low-cut frequency (Hz)
+    double airXoverHz    = 3600.0; // Target high-band air crossover (Hz)
+    double voicedHarmRms = 0.0;    // RMS loudness of tracked voiced harmonics H1..HN
+
+    std::array<double, kMaxHarmonics> partialFreq  {}; // Exact measured partial freq f_k (Hz)
+    std::array<double, kMaxHarmonics> partialAmp   {}; // Noise-floored partial amp A_k
+    std::array<double, kMaxHarmonics> harmRelRatio {}; // Harmonic-index relationship ratio R_k = A_k / E(k*f0)
+    std::array<double, kEnvBins>      envLog       {}; // Smooth log-amplitude True Spectral Envelope E(f)
+
+    // Evaluate continuous vocal-tract / body spectral envelope E(f) in linear amplitude at any frequency (Hz)
+    inline double sampleEnvLinear(double freqHz) const noexcept
+    {
+        static const double kInvLogSpan = 1.0 / std::log(kEnvMaxHz / kEnvMinHz);
+        if (freqHz <= kEnvMinHz)
+        {
+            const double octBelow = std::log2(kEnvMinHz / std::max(freqHz, 12.0));
+            const double drop = std::min(0.69314718, 0.34657359 * octBelow); // Gentle -3 dB/oct shelf, max -6 dB
+            return std::exp(envLog[0] - drop);
+        }
+        if (freqHz >= kEnvMaxHz)
+        {
+            const double octAbove = std::log2(freqHz / kEnvMaxHz);
+            return std::exp(envLog[kEnvBins - 1] - 1.38629436 * octAbove); // Smooth -12 dB/oct rolloff above 15 kHz
+        }
+
+        const double pos = std::log(freqHz / kEnvMinHz) * kInvLogSpan * static_cast<double>(kEnvBins - 1);
+        const int i0 = std::clamp(static_cast<int>(pos), 0, kEnvBins - 2);
+        const double frac = pos - static_cast<double>(i0);
+        const double logVal = envLog[static_cast<size_t>(i0)] * (1.0 - frac)
+                            + envLog[static_cast<size_t>(i0 + 1)] * frac;
+        return std::exp(logVal);
+    }
 };
 
 /**
@@ -27,6 +59,10 @@ struct SpectralFrame
  * Uses stereo power magnitude sqrt(0.5*(|L|^2 + |R|^2)) and anti-cancellation YIN fallback
  * so wide/out-of-phase stereo signals never drop out, plus both octave-up (2*f0) and
  * octave-down (0.5*f0) spectral harmonic verification.
+ *
+ * v2.2 Upgrade: Extracts a 64-bin log-frequency True Spectral Envelope E(f) and
+ * harmonic-index relationship profile R_k = A_k / E(k*f0) for timbre-preserving
+ * harmonic reconstruction harmonization (zero chipmunk/monster formant shift).
  */
 class SpectralFrameAnalyzer
 {
@@ -40,6 +76,15 @@ public:
 
         decimFactor = std::max(1, static_cast<int>(std::round(fs / 12000.0)));
         decimFs = fs / static_cast<double>(decimFactor);
+
+        // Precompute log-frequency bin centers for the 64-bin True Spectral Envelope
+        const double logSpan = std::log(kEnvMaxHz / kEnvMinHz);
+        for (int i = 0; i < kEnvBins; ++i)
+        {
+            const double u = static_cast<double>(i) / static_cast<double>(kEnvBins - 1);
+            envBinFreqHz[static_cast<size_t>(i)] = kEnvMinHz * std::exp(u * logSpan);
+            envBinLogFreq[static_cast<size_t>(i)] = std::log(envBinFreqHz[static_cast<size_t>(i)]);
+        }
 
         // Pre-allocate scratch buffers (100% RT-safe, zero allocations in processBlock!)
         decimBuf.resize(static_cast<size_t>(N / decimFactor + 4), 0.0);
@@ -89,8 +134,7 @@ public:
         const double rms = std::sqrt(powerStereo / static_cast<double>(centerLen));
         if (rms < 0.0012)
         {
-            outFrame.confidence = 0.0;
-            outFrame.partialAmp.fill(0.0);
+            clearUnvoicedFrame(outFrame);
             return;
         }
 
@@ -179,8 +223,7 @@ public:
 
         if (bestTau <= 1 || bestTau > tauMax)
         {
-            outFrame.confidence = 0.0;
-            outFrame.partialAmp.fill(0.0);
+            clearUnvoicedFrame(outFrame);
             return;
         }
 
@@ -243,7 +286,7 @@ public:
 
         if (conf < 0.20)
         {
-            outFrame.partialAmp.fill(0.0);
+            clearUnvoicedFrame(outFrame);
             return;
         }
 
@@ -267,34 +310,193 @@ public:
         outFrame.rawF0   = refinedF0;
         outFrame.cleanF0 = refinedF0;
 
-        // 7. Extract Exact Partial Frequency f_k & Clean Amplitude A_k for H1 .. H20
+        // 7. Extract Exact Partial Frequency f_k & Clean Amplitude A_k for H1..H32 (envelope) & H1..HN (synth)
         const int nHarm = std::clamp(numHarmonics, 1, kMaxHarmonics);
-        for (int k = 0; k < kMaxHarmonics; ++k)
+        int envMeasCount = 0;
+        double maxHarmAmp = 0.0;
+
+        for (int k = 0; k < kEnvHarmonics; ++k)
         {
             const int hk = k + 1;
             const double idealFreq = refinedF0 * static_cast<double>(hk);
 
-            if (hk > nHarm || idealFreq >= 0.43 * fs)
+            if (idealFreq >= 0.43 * fs)
             {
-                outFrame.partialFreq[static_cast<size_t>(k)] = idealFreq;
-                outFrame.partialAmp[static_cast<size_t>(k)]  = 0.0;
-                continue;
+                if (k < kMaxHarmonics)
+                {
+                    outFrame.partialFreq[static_cast<size_t>(k)] = idealFreq;
+                    outFrame.partialAmp[static_cast<size_t>(k)]  = 0.0;
+                }
+                break;
             }
 
             double fkMeas = idealFreq, cleanAmp = 0.0, prominence = 0.0;
             measurePartial(idealFreq, refinedF0, fkMeas, cleanAmp, prominence);
 
-            const double maxDev = idealFreq * 0.0128; // ~22 cents
-            const double clampedFk = std::clamp(fkMeas, idealFreq - maxDev, idealFreq + maxDev);
-            const double trust = std::clamp((prominence - 1.5) / 2.5, 0.0, 1.0);
-
-            outFrame.partialFreq[static_cast<size_t>(k)] = idealFreq + trust * (clampedFk - idealFreq);
             const double promGate = std::clamp((prominence - 1.15) / 1.15, 0.0, 1.0);
-            outFrame.partialAmp[static_cast<size_t>(k)]  = cleanAmp * promGate * conf;
+            const double gatedAmp = cleanAmp * promGate * conf;
+
+            envHarmFreq[static_cast<size_t>(k)] = idealFreq;
+            envHarmAmp[static_cast<size_t>(k)]  = gatedAmp;
+            maxHarmAmp = std::max(maxHarmAmp, gatedAmp);
+            envMeasCount = hk;
+
+            if (k < kMaxHarmonics)
+            {
+                const double maxDev = idealFreq * 0.0128; // ~22 cents
+                const double clampedFk = std::clamp(fkMeas, idealFreq - maxDev, idealFreq + maxDev);
+                const double trust = std::clamp((prominence - 1.5) / 2.5, 0.0, 1.0);
+                outFrame.partialFreq[static_cast<size_t>(k)] = idealFreq + trust * (clampedFk - idealFreq);
+                outFrame.partialAmp[static_cast<size_t>(k)]  = (hk <= nHarm) ? gatedAmp : 0.0;
+            }
         }
+
+        // Fill any remaining unmeasured partial slots cleanly
+        for (int k = envMeasCount; k < kMaxHarmonics; ++k)
+        {
+            outFrame.partialFreq[static_cast<size_t>(k)] = refinedF0 * static_cast<double>(k + 1);
+            outFrame.partialAmp[static_cast<size_t>(k)]  = 0.0;
+        }
+
+        // 8. Build True Spectral Envelope E(f) & Harmonic Relationship Ratios R_k = A_k / E(k*f0)
+        buildTrueSpectralEnvelope(refinedF0, conf, envMeasCount, maxHarmAmp, nHarm, outFrame);
     }
 
 private:
+    static void clearUnvoicedFrame(SpectralFrame& outFrame) noexcept
+    {
+        outFrame.confidence    = 0.0;
+        outFrame.voicedHarmRms = 0.0;
+        outFrame.partialAmp.fill(0.0);
+        outFrame.harmRelRatio.fill(0.0);
+        outFrame.envLog.fill(-16.0);
+    }
+
+    void buildTrueSpectralEnvelope(double f0,
+                                   double conf,
+                                   int measCount,
+                                   double maxHarmAmp,
+                                   int nHarm,
+                                   SpectralFrame& outFrame) noexcept
+    {
+        if (measCount <= 0 || maxHarmAmp <= 1e-7)
+        {
+            outFrame.voicedHarmRms = 0.0;
+            outFrame.harmRelRatio.fill(0.0);
+            outFrame.envLog.fill(-16.0);
+            return;
+        }
+
+        const double floorAmp   = std::max(maxHarmAmp * 1e-4, 1e-7);   // -80 dB relative floor
+        const double anchorMin  = std::max(maxHarmAmp * 0.015, 1e-6);  // -36.5 dB: real partial vs absent harmonic
+
+        // 8a. Anchor True Spectral Envelope ONLY on significant present partials (>= -36.5 dB of peak):
+        //   - Pure sine (only H1 present) -> flat envelope, R1=1, R2..20=0 (exact level at any interval!)
+        //   - Clarinet/Square (odd only) -> smoothly bridges absent even partials, R_odd=1, R_even=0!
+        //   - Human vocals/strings -> captures every formant peak (F1/F2/F3) AND formant valley faithfully!
+        int anchorCount = 0;
+        for (int k = 0; k < measCount; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            if (envHarmAmp[ku] >= anchorMin)
+            {
+                const size_t au = static_cast<size_t>(anchorCount);
+                envAnchorFreq[au]    = envHarmFreq[ku];
+                envAnchorLogFreq[au] = std::log(std::max(envHarmFreq[ku], 20.0));
+                envAnchorLog[au]     = std::log(envHarmAmp[ku]);
+                ++anchorCount;
+            }
+        }
+
+        if (anchorCount <= 0)
+        {
+            outFrame.voicedHarmRms = 0.0;
+            outFrame.harmRelRatio.fill(0.0);
+            outFrame.envLog.fill(-16.0);
+            return;
+        }
+
+        const double fFirst   = envAnchorFreq[0];
+        const double fLast    = envAnchorFreq[static_cast<size_t>(anchorCount - 1)];
+        const double logFirst = envAnchorLog[0];
+        const double logLast  = envAnchorLog[static_cast<size_t>(anchorCount - 1)];
+
+        // 8b. Sample continuous envelope onto the 64-bin log-frequency grid [45 Hz .. 15 kHz]
+        int curA = 0;
+        for (int i = 0; i < kEnvBins; ++i)
+        {
+            const size_t iu = static_cast<size_t>(i);
+            const double fi = envBinFreqHz[iu];
+            const double lfi = envBinLogFreq[iu];
+
+            if (anchorCount == 1)
+            {
+                // Single-partial tone (e.g. pure sine): flat envelope preserves exact unity gain at any interval
+                outFrame.envLog[iu] = logFirst;
+            }
+            else if (fi <= fFirst)
+            {
+                // Gentle -3 dB/oct chest-resonance shelf below f0 (capped at -6 dB)
+                const double octBelow = std::log2(fFirst / std::max(fi, 20.0));
+                const double drop = std::min(0.69314718, 0.34657359 * octBelow);
+                outFrame.envLog[iu] = logFirst - drop;
+            }
+            else if (fi <= fLast)
+            {
+                while (curA + 1 < anchorCount - 1 && envAnchorFreq[static_cast<size_t>(curA + 1)] < fi)
+                    ++curA;
+                const size_t a0 = static_cast<size_t>(curA);
+                const size_t a1 = static_cast<size_t>(std::min(curA + 1, anchorCount - 1));
+                const double span = std::max(envAnchorLogFreq[a1] - envAnchorLogFreq[a0], 1e-6);
+                const double u = std::clamp((lfi - envAnchorLogFreq[a0]) / span, 0.0, 1.0);
+                outFrame.envLog[iu] = envAnchorLog[a0] * (1.0 - u) + envAnchorLog[a1] * u;
+            }
+            else
+            {
+                // Above highest significant harmonic: blend real upper magSpec peaks with smooth rolloff
+                const double pk = (fi < 0.44 * fs) ? (localPeakMag(fi, fi * 0.08) * conf) : 0.0;
+                const double specLog = std::log(std::max(pk, floorAmp));
+                const double octAbove = std::log2(fi / std::max(fLast, 20.0));
+                const double gentleTail = logLast - 0.85 * octAbove;
+                outFrame.envLog[iu] = std::max(gentleTail - 1.5, std::min(specLog, logLast - 0.35 * octAbove));
+            }
+        }
+
+        // 8c. Light 2-pass symmetric smoothing (FWHM ~2.5 semitones) in log-amplitude domain
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            envSmoothTmp[0] = 0.78 * outFrame.envLog[0] + 0.22 * outFrame.envLog[1];
+            for (int i = 1; i < kEnvBins - 1; ++i)
+            {
+                const size_t iu = static_cast<size_t>(i);
+                envSmoothTmp[iu] = 0.22 * outFrame.envLog[iu - 1]
+                                 + 0.56 * outFrame.envLog[iu]
+                                 + 0.22 * outFrame.envLog[iu + 1];
+            }
+            envSmoothTmp[kEnvBins - 1] = 0.22 * outFrame.envLog[kEnvBins - 2]
+                                       + 0.78 * outFrame.envLog[kEnvBins - 1];
+            outFrame.envLog = envSmoothTmp;
+        }
+
+        // 8d. Compute harmonic-index relationship ratios R_k = A_k / E(k*f0) and source voiced RMS
+        double sumSq = 0.0;
+        for (int k = 0; k < kMaxHarmonics; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            const double ak = outFrame.partialAmp[ku];
+            if (k >= nHarm || ak <= floorAmp * 2.0)
+            {
+                outFrame.harmRelRatio[ku] = 0.0;
+                continue;
+            }
+            sumSq += ak * ak;
+            const double envAtK = outFrame.sampleEnvLinear(outFrame.partialFreq[ku]);
+            outFrame.harmRelRatio[ku] = std::clamp(ak / std::max(envAtK, 1e-9), 0.0, 1.35);
+        }
+        outFrame.voicedHarmRms = std::sqrt(sumSq);
+        (void) f0;
+    }
+
     double localPeakMag(double centerHz, double tolHz) const noexcept
     {
         const int bLo = std::clamp(static_cast<int>(std::floor((centerHz - tolHz) / binHz)), 1, numBins - 2);
@@ -359,6 +561,16 @@ private:
     std::vector<double> cmndfBuf;
     std::vector<double> magSpec;
     std::vector<double> logMagSpec;
+
+    // Pre-allocated RT-safe scratch arrays for True Spectral Envelope computation
+    std::array<double, kEnvBins>      envBinFreqHz  {};
+    std::array<double, kEnvBins>      envBinLogFreq {};
+    std::array<double, kEnvBins>      envSmoothTmp  {};
+    std::array<double, kEnvHarmonics> envHarmFreq      {};
+    std::array<double, kEnvHarmonics> envHarmAmp       {};
+    std::array<double, kEnvHarmonics> envAnchorFreq    {};
+    std::array<double, kEnvHarmonics> envAnchorLogFreq {};
+    std::array<double, kEnvHarmonics> envAnchorLog     {};
 };
 
 } // namespace choirfairy2

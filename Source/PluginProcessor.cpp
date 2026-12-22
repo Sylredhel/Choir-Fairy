@@ -30,8 +30,26 @@ ChoirFairyAudioProcessor::ChoirFairyAudioProcessor()
     pOutGain    = apvts.getRawParameterValue("outGain");
     pBypass     = apvts.getRawParameterValue("bypass");
 
+    pHarmKey        = apvts.getRawParameterValue("harmKey");
+    pHarmScale      = apvts.getRawParameterValue("harmScale");
+    pHarmVoice1     = apvts.getRawParameterValue("harmVoice1");
+    pHarmVoice2     = apvts.getRawParameterValue("harmVoice2");
+    pHarmVoice3     = apvts.getRawParameterValue("harmVoice3");
+    pHarmMix        = apvts.getRawParameterValue("harmMixPct");
+    pHarmTimbreLock = apvts.getRawParameterValue("harmTimbreLockPct");
+    pHarmSpread     = apvts.getRawParameterValue("harmSpreadPct");
+    pHarmTilt       = apvts.getRawParameterValue("harmTiltDb");
+    pHarmAir        = apvts.getRawParameterValue("harmAirPct");
+    pHarmSolo       = apvts.getRawParameterValue("harmSolo");
+
     for (auto& a : harmAmpAtomic)
         a.store(0.0f, std::memory_order_relaxed);
+    for (int s = 0; s < kHarmSlots; ++s)
+    {
+        harmSlotFreqAtomic[static_cast<size_t>(s)].store(0.0f, std::memory_order_relaxed);
+        harmSlotSemisAtomic[static_cast<size_t>(s)].store(0.0f, std::memory_order_relaxed);
+        harmSlotActiveAtomic[static_cast<size_t>(s)].store(false, std::memory_order_relaxed);
+    }
 }
 
 ChoirFairyAudioProcessor::~ChoirFairyAudioProcessor() = default;
@@ -40,7 +58,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoirFairyAudioProcessor::cr
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
 
-    // 1. Pitch Range & Surgical Tracking Low-Cut
+    // 1. Pitch Range & Surgical Tracking Low-Cut (v2.1 preserved IDs)
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "minF0", 1 }, "Min Pitch",
         juce::NormalisableRange<float>(45.0f, 300.0f, 1.0f, 0.5f), 75.0f));
@@ -61,7 +79,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoirFairyAudioProcessor::cr
         juce::ParameterID { "lowCutFloor", 1 }, "Unvoiced Floor",
         juce::NormalisableRange<float>(20.0f, 250.0f, 1.0f, 0.5f), 60.0f));
 
-    // 2. 20-Harmonic SMS Stereo Choir Doubler
+    // 2. 20-Harmonic SMS Stereo Choir Doubler (v2.1 preserved IDs)
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID { "voiceMode", 1 }, "Choir Voices",
         juce::StringArray { "2-VOICE (Tight)", "4-VOICE (Choir)" }, 1));
@@ -92,7 +110,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoirFairyAudioProcessor::cr
         juce::ParameterID { "doublerMixPct", 1 }, "Doubler Mix",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 45.0f));
 
-    // 3. Audition & Output
+    // 3. Audition & Output (v2.1 preserved IDs)
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID { "audition", 1 }, "Audition",
         juce::StringArray { "NORMAL (Dry+Wet)", "WET ONLY (Doubles)", "SINES ONLY (H1-HN)", "AIR ONLY (>HN)" }, 0));
@@ -101,6 +119,45 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoirFairyAudioProcessor::cr
         juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
     params.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID { "bypass", 1 }, "Bypass", false));
+
+    // 4. Timbre-Preserving Harmonic Reconstruction Harmonizer (v2.2 new IDs, default mix 0% for session compat)
+    const juce::StringArray intervalNames {
+        "OFF", "-Oct", "-7th", "-6th", "-5th", "-4th", "-3rd", "-2nd",
+        "+2nd", "+3rd", "+4th", "+5th", "+6th", "+7th", "+Oct"
+    };
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { "harmKey", 1 }, "Harmony Key",
+        juce::StringArray { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" }, 0));
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { "harmScale", 1 }, "Harmony Scale",
+        juce::StringArray {
+            "Major (Ionian)", "Minor (Aeolian)", "Dorian", "Phrygian", "Lydian",
+            "Mixolydian", "Harmonic Min", "Pent Maj", "Pent Min", "Fixed (Chrom)"
+        }, 0));
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { "harmVoice1", 1 }, "Harmony Voice 1", intervalNames, 9));  // +3rd
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { "harmVoice2", 1 }, "Harmony Voice 2", intervalNames, 11)); // +5th
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { "harmVoice3", 1 }, "Harmony Voice 3", intervalNames, 0));  // OFF
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "harmMixPct", 1 }, "Harmony Mix",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "harmTimbreLockPct", 1 }, "Timbre Lock",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 100.0f));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "harmSpreadPct", 1 }, "Harmony Spread",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 70.0f));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "harmTiltDb", 1 }, "Harmony Tone",
+        juce::NormalisableRange<float>(-6.0f, 6.0f, 0.1f), -1.5f));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "harmAirPct", 1 }, "Harmony Air",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 35.0f));
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { "harmSolo", 1 }, "Harmony Solo", false));
 
     return { params.begin(), params.end() };
 }
@@ -129,6 +186,11 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     smFormantVar.reset(fs, rampSec);
     smWidth.reset(fs, rampSec);
     smMix.reset(fs, rampSec);
+    smHarmMix.reset(fs, rampSec);
+    smHarmTimbreLock.reset(fs, rampSec);
+    smHarmSpread.reset(fs, rampSec);
+    smHarmTilt.reset(fs, rampSec);
+    smHarmAir.reset(fs, rampSec);
     smOutGainLin.reset(fs, rampSec);
 
     smOffsetSt.setCurrentAndTargetValue(pOffsetSt->load());
@@ -141,6 +203,11 @@ void ChoirFairyAudioProcessor::prepareToPlay(double sampleRate, int)
     smFormantVar.setCurrentAndTargetValue(pFormantVar->load() * 0.01);
     smWidth.setCurrentAndTargetValue(pWidth->load() * 0.01);
     smMix.setCurrentAndTargetValue(pMix->load() * 0.01);
+    smHarmMix.setCurrentAndTargetValue(pHarmMix->load() * 0.01);
+    smHarmTimbreLock.setCurrentAndTargetValue(pHarmTimbreLock->load() * 0.01);
+    smHarmSpread.setCurrentAndTargetValue(pHarmSpread->load() * 0.01);
+    smHarmTilt.setCurrentAndTargetValue(pHarmTilt->load());
+    smHarmAir.setCurrentAndTargetValue(pHarmAir->load() * 0.01);
     smOutGainLin.setCurrentAndTargetValue(std::pow(10.0, static_cast<double>(pOutGain->load()) * 0.05));
     pendingSnap.store(false, std::memory_order_relaxed);
 }
@@ -191,6 +258,11 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
         smFormantVar.setCurrentAndTargetValue(pFormantVar->load() * 0.01);
         smWidth.setCurrentAndTargetValue(pWidth->load() * 0.01);
         smMix.setCurrentAndTargetValue(pMix->load() * 0.01);
+        smHarmMix.setCurrentAndTargetValue(pHarmMix->load() * 0.01);
+        smHarmTimbreLock.setCurrentAndTargetValue(pHarmTimbreLock->load() * 0.01);
+        smHarmSpread.setCurrentAndTargetValue(pHarmSpread->load() * 0.01);
+        smHarmTilt.setCurrentAndTargetValue(pHarmTilt->load());
+        smHarmAir.setCurrentAndTargetValue(pHarmAir->load() * 0.01);
         smOutGainLin.setCurrentAndTargetValue(tgtOutGainLin);
     }
     else
@@ -205,6 +277,11 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
         smFormantVar.setTargetValue(pFormantVar->load() * 0.01);
         smWidth.setTargetValue(pWidth->load() * 0.01);
         smMix.setTargetValue(pMix->load() * 0.01);
+        smHarmMix.setTargetValue(pHarmMix->load() * 0.01);
+        smHarmTimbreLock.setTargetValue(pHarmTimbreLock->load() * 0.01);
+        smHarmSpread.setTargetValue(pHarmSpread->load() * 0.01);
+        smHarmTilt.setTargetValue(pHarmTilt->load());
+        smHarmAir.setTargetValue(pHarmAir->load() * 0.01);
         smOutGainLin.setTargetValue(tgtOutGainLin);
     }
 
@@ -217,6 +294,13 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
     p.numHarmonics   = static_cast<int>(std::round(pNumHarm->load()));
     p.audition       = static_cast<choirfairy2::AuditionMode>(static_cast<int>(std::round(pAudition->load())));
     p.bypass         = pBypass->load() > 0.5f;
+
+    p.harmKeyRootPc    = static_cast<int>(std::round(pHarmKey->load()));
+    p.harmScale        = static_cast<choirfairy2::HarmScale>(static_cast<int>(std::round(pHarmScale->load())));
+    p.harmIntervals[0] = static_cast<choirfairy2::HarmInterval>(static_cast<int>(std::round(pHarmVoice1->load())));
+    p.harmIntervals[1] = static_cast<choirfairy2::HarmInterval>(static_cast<int>(std::round(pHarmVoice2->load())));
+    p.harmIntervals[2] = static_cast<choirfairy2::HarmInterval>(static_cast<int>(std::round(pHarmVoice3->load())));
+    p.harmSolo         = pHarmSolo->load() > 0.5f;
 
     const bool hasInR  = (numInCh >= 2 && bufCh >= 2);
     const bool hasOutR = (numOutCh >= 2 && bufCh >= 2);
@@ -238,6 +322,11 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
         p.formantVar     = smFormantVar.getNextValue();
         p.stereoWidth    = smWidth.getNextValue();
         p.doublerMix     = smMix.getNextValue();
+        p.harmMix        = smHarmMix.getNextValue();
+        p.harmTimbreLock = smHarmTimbreLock.getNextValue();
+        p.harmSpread     = smHarmSpread.getNextValue();
+        p.harmTiltDb     = smHarmTilt.getNextValue();
+        p.harmAirBlend   = smHarmAir.getNextValue();
         p.outputGainLin  = smOutGainLin.getNextValue();
 
         const float rawL = inL[i];
@@ -271,6 +360,14 @@ void ChoirFairyAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, ju
     for (int k = 0; k < kMaxHarmonics; ++k)
         harmAmpAtomic[static_cast<size_t>(k)].store(
             static_cast<float>(engine.getHarmonicAmp(k)), std::memory_order_relaxed);
+
+    for (int s = 0; s < kHarmSlots; ++s)
+    {
+        const size_t su = static_cast<size_t>(s);
+        harmSlotFreqAtomic[su].store(static_cast<float>(engine.getHarmSlotFreqHz(s)), std::memory_order_relaxed);
+        harmSlotSemisAtomic[su].store(static_cast<float>(engine.getHarmSlotSemitones(s)), std::memory_order_relaxed);
+        harmSlotActiveAtomic[su].store(engine.isHarmSlotActive(s), std::memory_order_relaxed);
+    }
 }
 
 juce::AudioProcessorEditor* ChoirFairyAudioProcessor::createEditor()

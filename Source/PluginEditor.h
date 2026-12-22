@@ -24,6 +24,8 @@ private:
                    bool bipolar, const juce::String& tip);
     void registerTip(juce::Component& c, const juce::String& tip);
     void loadFactoryPresetByIdx(int idx);
+    void applyChordQuickVoicing(int chordIdx);
+    void syncChordBoxFromVoices();
     void openSavePresetDialog();
     void openLoadPresetDialog();
 
@@ -53,8 +55,15 @@ private:
     juce::Slider       outGainKnob;
     juce::ToggleButton bypassBtn { "BYPASS" };
 
+    // Card 4: Timbre-Preserving Harmonic Reconstruction Harmonizer (v2.2)
+    juce::ComboBox     harmKeyBox, harmScaleBox, chordQuickBox;
+    juce::ComboBox     harmVoice1Box, harmVoice2Box, harmVoice3Box;
+    juce::Slider       harmMixKnob, harmTimbreLockKnob, harmSpreadKnob, harmTiltKnob, harmAirKnob;
+    juce::ToggleButton harmSoloBtn { "HARM SOLO" };
+
     juce::String hoverTipText { "Hover over any control for a quick guide, or pick a factory preset above." };
     int currentFactoryPresetIdx = 0;
+    bool updatingChordQuick = false;
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     using SAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -69,6 +78,10 @@ private:
     std::unique_ptr<CAtt> attAudition;
     std::unique_ptr<SAtt> attOutGain;
     std::unique_ptr<BAtt> attBypass;
+
+    std::unique_ptr<CAtt> attHarmKey, attHarmScale, attHarmV1, attHarmV2, attHarmV3;
+    std::unique_ptr<SAtt> attHarmMix, attHarmTimbreLock, attHarmSpread, attHarmTilt, attHarmAir;
+    std::unique_ptr<BAtt> attHarmSolo;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChoirFairyAudioProcessorEditor)
 };
